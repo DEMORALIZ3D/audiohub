@@ -5,11 +5,13 @@ import os
 import re
 import socket
 import time
+import urllib.parse
 import xml.etree.ElementTree as ET
 from typing import Dict, List, Optional, Any
 import httpx
 
 logger = logging.getLogger(__name__)
+
 
 class DlnaDevice:
     def __init__(
@@ -31,21 +33,35 @@ class DlnaDevice:
         self.device_type = device_type
         self.is_playing = False
         self.current_track: Optional[Dict[str, Any]] = None
-        self.position_seconds = 0
-        self.volume = 0.5
-        self.last_seen = time.time()
+        self.position_seconds: float = 0.0
+        self.duration_seconds: float = 0.0
+        self.volume: float = 0.5
+        self.last_seen: float = time.time()
+        self.queue: List[Dict[str, Any]] = []
+        self.queue_index: int = 0
+        self.user_id: Optional[str] = None
+        self.started_at: float = 0.0
+        self.base_position: float = 0.0
+        self.last_advance_at: float = 0.0
+        self.manually_stopped: bool = False
 
     def to_dict(self) -> Dict[str, Any]:
+        dur = self.duration_seconds
+        if not dur and self.current_track:
+            dur = float(self.current_track.get("duration_seconds") or 0)
         return {
             "id": self.id,
             "name": self.name,
             "device_type": self.device_type,
-            "is_active": self.is_playing,
+            "is_active": self.is_playing or bool(self.current_track),
             "is_current_device": False,
             "volume": self.volume,
             "current_track": self.current_track,
             "is_playing": self.is_playing,
-            "position_seconds": self.position_seconds,
+            "position_seconds": round(self.position_seconds, 1),
+            "duration_seconds": round(dur, 1),
+            "queue_index": self.queue_index,
+            "queue_length": len(self.queue),
             "last_seen": self.last_seen,
             "is_dlna": True,
             "ip": self.ip,
@@ -75,6 +91,116 @@ class DlnaService:
         self._scan_lock = asyncio.Lock()
         self.lan_host = _detect_lan_host()
         self.lan_port = int(os.getenv("PORT", "4533"))
+        self.on_track_ended_callback: Optional[Any] = None
+        self.on_track_changed_callback: Optional[Any] = None
+        self._monitor_task: Optional[asyncio.Task] = None
+
+    def _ensure_monitor_running(self):
+        try:
+            loop = asyncio.get_running_loop()
+            if self._monitor_task is None or self._monitor_task.done():
+                self._monitor_task = loop.create_task(self._monitor_loop())
+        except Exception:
+            pass
+
+    async def _monitor_loop(self):
+        while True:
+            await asyncio.sleep(2.0)
+            try:
+                any_active = False
+                now = time.time()
+                for dev_id, dev in list(self.devices.items()):
+                    if not dev.is_playing or not dev.current_track:
+                        continue
+                    any_active = True
+                    if dev.started_at > 0:
+                        elapsed = max(0.0, now - dev.started_at)
+                        est_pos = dev.base_position + elapsed
+                        dur = dev.duration_seconds or float(dev.current_track.get("duration_seconds") or 0)
+                        if dur > 0:
+                            dev.position_seconds = min(est_pos, dur)
+                        else:
+                            dev.position_seconds = est_pos
+
+                        if dur > 10 and est_pos >= dur + 1.5 and not dev.manually_stopped:
+                            logger.info(f"DLNA monitor advancing {dev.name} ({dev_id}) after {dur:.1f}s.")
+                            await self.handle_track_finished(dev_id)
+
+                if not any_active:
+                    return
+            except Exception as e:
+                logger.debug(f"DLNA monitor loop warning: {e}")
+
+    async def handle_track_finished(self, dev_id: str):
+        dev = self.devices.get(dev_id)
+        if not dev:
+            return
+        now = time.time()
+        if (now - dev.last_advance_at) < 4.0:
+            return
+        dev.last_advance_at = now
+        dev.is_playing = False
+
+        if dev.queue and (dev.queue_index + 1) < len(dev.queue):
+            dev.queue_index += 1
+            next_track = dev.queue[dev.queue_index]
+            ok = await self.play_track(
+                device_id=dev_id,
+                track_id=next_track["id"],
+                title=next_track.get("title", "Unknown Track"),
+                artist=next_track.get("artist", "Unknown Artist"),
+                album=next_track.get("album"),
+                cover_url=next_track.get("cover_url"),
+                position_seconds=0,
+                duration_seconds=int(next_track.get("duration_seconds") or 0),
+                user_id=dev.user_id,
+            )
+            if ok and self.on_track_changed_callback:
+                try:
+                    await self.on_track_changed_callback(dev_id, next_track, dev.queue_index, dev.queue)
+                except Exception:
+                    pass
+            return
+
+        if self.on_track_ended_callback:
+            try:
+                await self.on_track_ended_callback(dev_id)
+            except Exception:
+                pass
+
+    async def play_next(self, device_id: str) -> bool:
+        dev = self.devices.get(device_id)
+        if not dev:
+            return False
+        dev.last_advance_at = 0.0
+        await self.handle_track_finished(device_id)
+        return True
+
+    async def play_prev(self, device_id: str) -> bool:
+        dev = self.devices.get(device_id)
+        if not dev:
+            return False
+        if dev.queue and dev.queue_index > 0:
+            dev.queue_index -= 1
+            prev_track = dev.queue[dev.queue_index]
+            ok = await self.play_track(
+                device_id=device_id,
+                track_id=prev_track["id"],
+                title=prev_track.get("title", "Unknown Track"),
+                artist=prev_track.get("artist", "Unknown Artist"),
+                album=prev_track.get("album"),
+                cover_url=prev_track.get("cover_url"),
+                position_seconds=0,
+                duration_seconds=int(prev_track.get("duration_seconds") or 0),
+                user_id=dev.user_id,
+            )
+            if ok and self.on_track_changed_callback:
+                try:
+                    await self.on_track_changed_callback(device_id, prev_track, dev.queue_index, dev.queue)
+                except Exception:
+                    pass
+            return ok
+        return False
 
     async def scan_devices(self, force: bool = False) -> List[Dict[str, Any]]:
         """
@@ -86,13 +212,11 @@ class DlnaService:
             return [d.to_dict() for d in self.devices.values()]
 
         async with self._scan_lock:
-            # Recheck inside lock
             if not force and (now - self.last_scan_time) < 45.0 and self.devices:
                 return [d.to_dict() for d in self.devices.values()]
 
             limits = httpx.Limits(max_connections=150, max_keepalive_connections=30)
             async with httpx.AsyncClient(limits=limits, timeout=1.2) as client:
-                # Quick probes on known device IPs first for instant discovery
                 priority_ips_env = os.getenv("DLNA_PRIORITY_IPS") or os.getenv("CAST_PRIORITY_IPS", "")
                 priority_ips = [ip.strip() for ip in priority_ips_env.split(",") if ip.strip()]
 
@@ -112,7 +236,17 @@ class DlnaService:
 
                 for r in results:
                     if isinstance(r, DlnaDevice):
-                        self.devices[r.id] = r
+                        existing = self.devices.get(r.id)
+                        if existing:
+                            existing.name = r.name
+                            existing.ip = r.ip
+                            existing.control_url = r.control_url
+                            existing.rendering_control_url = r.rendering_control_url
+                            existing.model_name = r.model_name
+                            existing.device_type = r.device_type
+                            existing.last_seen = time.time()
+                        else:
+                            self.devices[r.id] = r
 
             self.last_scan_time = time.time()
             return [d.to_dict() for d in self.devices.values()]
@@ -180,19 +314,52 @@ class DlnaService:
         artist: str,
         album: Optional[str] = None,
         cover_url: Optional[str] = None,
-        position_seconds: int = 0
+        position_seconds: int = 0,
+        duration_seconds: int = 0,
+        queue: Optional[List[Dict[str, Any]]] = None,
+        user_id: Optional[str] = None,
     ) -> bool:
         """Sends SetAVTransportURI and Play commands to the target DLNA device."""
         dev = self.devices.get(device_id)
         if not dev:
-            # Try to discover if missing
             await self.scan_devices()
             dev = self.devices.get(device_id)
             if not dev:
                 logger.error(f"DLNA device not found: {device_id}")
                 return False
 
-        import urllib.parse
+        if user_id:
+            dev.user_id = user_id
+
+        if queue and isinstance(queue, list) and len(queue) > 0:
+            dev.queue = queue
+            found_idx = next((i for i, t in enumerate(queue) if t.get("id") == track_id), 0)
+            dev.queue_index = found_idx
+        elif dev.queue:
+            found_idx = next((i for i, t in enumerate(dev.queue) if t.get("id") == track_id), -1)
+            if found_idx >= 0:
+                dev.queue_index = found_idx
+            else:
+                dev.queue.append({
+                    "id": track_id,
+                    "title": title,
+                    "artist": artist,
+                    "album": album,
+                    "cover_url": cover_url,
+                    "duration_seconds": duration_seconds,
+                })
+                dev.queue_index = len(dev.queue) - 1
+        else:
+            dev.queue = [{
+                "id": track_id,
+                "title": title,
+                "artist": artist,
+                "album": album,
+                "cover_url": cover_url,
+                "duration_seconds": duration_seconds,
+            }]
+            dev.queue_index = 0
+
         q_params = []
         if title:
             q_params.append(f"title={urllib.parse.quote(title)}")
@@ -202,6 +369,8 @@ class DlnaService:
             q_params.append(f"album={urllib.parse.quote(album)}")
         if cover_url:
             q_params.append(f"cover_url={urllib.parse.quote(cover_url)}")
+        if dev.user_id:
+            q_params.append(f"user_id={urllib.parse.quote(dev.user_id)}")
         qs = f"?{'&'.join(q_params)}" if q_params else ""
         stream_url = f"http://{self.lan_host}:{self.lan_port}/api/v1/stream/{track_id}{qs}"
 
@@ -212,7 +381,7 @@ class DlnaService:
         didl = (
             '<DIDL-Lite xmlns="urn:schemas-upnp-org:metadata-1-0/DIDL-Lite/" '
             'xmlns:dc="http://purl.org/dc/elements/1.1/" '
-            'xmlns:upnp="urn:schemas-upnp-org:metadata-1-0/upnp/" '
+            'xmlns:upnp="http://purl.org/dc/elements/1.1/" '
             'xmlns:dlna="urn:schemas-dlna-org:metadata-1-0/">'
             '<item id="0" parentID="-1" restricted="1">'
             f'<dc:title>{clean_title}</dc:title>'
@@ -250,7 +419,6 @@ class DlnaService:
 
         async with httpx.AsyncClient(timeout=4.0) as client:
             try:
-                # 1. SetAVTransportURI
                 r1 = await client.post(
                     dev.control_url,
                     headers={
@@ -263,7 +431,6 @@ class DlnaService:
                     logger.warning(f"DLNA SetAVTransportURI failed for {dev.name}: {r1.status_code} {r1.text}")
                     return False
 
-                # 2. Play
                 r2 = await client.post(
                     dev.control_url,
                     headers={
@@ -274,15 +441,21 @@ class DlnaService:
                 )
                 if r2.status_code == 200:
                     dev.is_playing = True
+                    dev.manually_stopped = False
+                    dev.started_at = time.time()
+                    dev.base_position = float(position_seconds or 0)
+                    dev.position_seconds = float(position_seconds or 0)
+                    dev.duration_seconds = float(duration_seconds or 0)
                     dev.current_track = {
                         "id": track_id,
                         "title": title,
                         "artist": artist,
                         "album": album,
-                        "cover_url": cover_url
+                        "cover_url": cover_url,
+                        "duration_seconds": duration_seconds,
                     }
-                    dev.position_seconds = 0
                     dev.last_seen = time.time()
+                    self._ensure_monitor_running()
                     return True
                 else:
                     logger.warning(f"DLNA Play failed for {dev.name}: {r2.status_code} {r2.text}")
@@ -314,6 +487,8 @@ class DlnaService:
                     content=body.encode('utf-8')
                 )
                 if r.status_code == 200:
+                    if dev.is_playing and dev.started_at > 0:
+                        dev.base_position = dev.position_seconds
                     dev.is_playing = False
                     return True
             except Exception as e:
@@ -345,6 +520,9 @@ class DlnaService:
                 )
                 if r.status_code == 200:
                     dev.is_playing = True
+                    dev.manually_stopped = False
+                    dev.started_at = time.time()
+                    self._ensure_monitor_running()
                     return True
             except Exception as e:
                 logger.error(f"DLNA resume error: {e}")
@@ -354,6 +532,8 @@ class DlnaService:
         dev = self.devices.get(device_id)
         if not dev:
             return False
+        dev.manually_stopped = True
+        dev.is_playing = False
         body = """<?xml version="1.0" encoding="utf-8"?>
 <s:Envelope xmlns:s="http://schemas.xmlsoap.org/soap/envelope/" s:encodingStyle="http://schemas.xmlsoap.org/soap/encoding/">
   <s:Body>
@@ -373,7 +553,6 @@ class DlnaService:
                     content=body.encode('utf-8')
                 )
                 if r.status_code == 200:
-                    dev.is_playing = False
                     dev.current_track = None
                     return True
             except Exception as e:

@@ -1,5 +1,5 @@
 import type React from 'react';
-import { createContext, useContext, useEffect, useRef, useState } from 'react';
+import { createContext, useCallback, useContext, useEffect, useRef, useState } from 'react';
 import type { Track } from '../types';
 
 declare global {
@@ -24,6 +24,7 @@ interface CastContextType {
   castPlayOrPause: () => void;
   castSeek: (seconds: number) => void;
   castSetVolume: (volume: number) => void;
+  registerCastTrackEndedHandler: (fn: (() => void) | null) => void;
 }
 
 const CastContext = createContext<CastContextType | null>(null);
@@ -39,6 +40,14 @@ export const CastProvider: React.FC<{ children: React.ReactNode }> = ({ children
 
   const remotePlayerRef = useRef<any>(null);
   const remotePlayerControllerRef = useRef<any>(null);
+  const onTrackEndedRef = useRef<(() => void) | null>(null);
+  const lastPlayerStateRef = useRef<string | null>(null);
+  const isLoadingCastRef = useRef<boolean>(false);
+  const lastAdvanceTimeRef = useRef<number>(0);
+
+  const registerCastTrackEndedHandler = useCallback((fn: (() => void) | null) => {
+    onTrackEndedRef.current = fn;
+  }, []);
 
   // Initialize Cast SDK
   useEffect(() => {
@@ -93,11 +102,49 @@ export const CastProvider: React.FC<{ children: React.ReactNode }> = ({ children
           },
         );
 
+        // Listen for player state changes (detect track completion on Chromecast)
+        controller.addEventListener(
+          window.cast.framework.RemotePlayerEventType.PLAYER_STATE_CHANGED,
+          () => {
+            const state = player.playerState;
+            const session = castContext.getCurrentSession();
+            const mediaSession = session?.getMediaSession();
+            const idleReason = mediaSession?.idleReason;
+
+            if (state === 'PLAYING' || state === 'BUFFERING') {
+              isLoadingCastRef.current = false;
+            } else if (state === 'IDLE' && !isLoadingCastRef.current) {
+              const now = Date.now();
+              if (
+                (idleReason === 'FINISHED' || lastPlayerStateRef.current === 'PLAYING') &&
+                idleReason !== 'INTERRUPTED' &&
+                idleReason !== 'CANCELLED' &&
+                now - lastAdvanceTimeRef.current > 3500
+              ) {
+                lastAdvanceTimeRef.current = now;
+                onTrackEndedRef.current?.();
+              }
+            }
+            lastPlayerStateRef.current = state;
+          },
+        );
+
         // Listen for current time
         controller.addEventListener(
           window.cast.framework.RemotePlayerEventType.CURRENT_TIME_CHANGED,
           () => {
-            setCastTime(player.currentTime);
+            const cur = player.currentTime || 0;
+            const dur = player.duration || 0;
+            setCastTime(cur);
+            if (
+              dur > 10 &&
+              cur >= dur - 0.8 &&
+              !isLoadingCastRef.current &&
+              Date.now() - lastAdvanceTimeRef.current > 4000
+            ) {
+              lastAdvanceTimeRef.current = Date.now();
+              onTrackEndedRef.current?.();
+            }
           },
         );
 
@@ -156,10 +203,20 @@ export const CastProvider: React.FC<{ children: React.ReactNode }> = ({ children
       const session = castContext.getCurrentSession();
       if (!session) return false;
 
-      // Absolute stream URL reachable by Google Cast speaker
+      isLoadingCastRef.current = true;
+      setTimeout(() => {
+        isLoadingCastRef.current = false;
+      }, 5000);
+
+      // Absolute stream URL reachable by Google Cast speaker with metadata query params
       const userId = localStorage.getItem('audiohub_user_id');
-      const userQs = userId ? `?user_id=${encodeURIComponent(userId)}` : '';
-      const streamUrl = `${window.location.origin}/api/v1/stream/${track.id}${userQs}`;
+      const params = new URLSearchParams();
+      if (userId) params.set('user_id', userId);
+      if (track.title) params.set('title', track.title);
+      if (track.artist) params.set('artist', track.artist);
+      if (track.album) params.set('album', track.album);
+      const qs = params.toString();
+      const streamUrl = `${window.location.origin}/api/v1/stream/${track.id}${qs ? `?${qs}` : ''}`;
 
       const mediaInfo = new window.chrome.cast.media.MediaInfo(streamUrl, 'audio/mp4');
       mediaInfo.metadata = new window.chrome.cast.media.MusicTrackMediaMetadata();
@@ -167,7 +224,10 @@ export const CastProvider: React.FC<{ children: React.ReactNode }> = ({ children
       mediaInfo.metadata.artist = track.artist;
       if (track.album) mediaInfo.metadata.albumName = track.album;
       if (track.cover_url) {
-        mediaInfo.metadata.images = [{ url: track.cover_url }];
+        const fullCover = track.cover_url.startsWith('/')
+          ? `${window.location.origin}${track.cover_url}`
+          : track.cover_url;
+        mediaInfo.metadata.images = [{ url: fullCover }];
       }
 
       const request = new window.chrome.cast.media.LoadRequest(mediaInfo);
@@ -177,6 +237,7 @@ export const CastProvider: React.FC<{ children: React.ReactNode }> = ({ children
       await session.loadMedia(request);
       return true;
     } catch (err) {
+      isLoadingCastRef.current = false;
       console.error('Failed to load media on Google Cast speaker:', err);
       return false;
     }
@@ -218,6 +279,7 @@ export const CastProvider: React.FC<{ children: React.ReactNode }> = ({ children
         castPlayOrPause,
         castSeek,
         castSetVolume,
+        registerCastTrackEndedHandler,
       }}
     >
       {children}

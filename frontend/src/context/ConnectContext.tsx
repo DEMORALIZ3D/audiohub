@@ -46,12 +46,12 @@ function getOrCreateDeviceId(): string {
   try {
     let id = localStorage.getItem('audiohub_device_id');
     if (!id) {
-      id = 'dev_' + Math.random().toString(36).substring(2, 10) + '_' + Date.now().toString(36);
+      id = `dev_${Math.random().toString(36).substring(2, 10)}_${Date.now().toString(36)}`;
       localStorage.setItem('audiohub_device_id', id);
     }
     return id;
   } catch {
-    return 'dev_' + Math.random().toString(36).substring(2, 10);
+    return `dev_${Math.random().toString(36).substring(2, 10)}`;
   }
 }
 
@@ -113,6 +113,7 @@ export const ConnectProvider: React.FC<{ children: React.ReactNode }> = ({ child
     nextTrack,
     prevTrack,
     registerPlayInterceptor,
+    syncRemoteTrackChange,
     setPlaybackRate,
     activeRoom,
   } = usePlayer();
@@ -124,6 +125,28 @@ export const ConnectProvider: React.FC<{ children: React.ReactNode }> = ({ child
   const reconnectTimeoutRef = useRef<any>(null);
   const isPlayingRef = useRef(isPlaying);
   isPlayingRef.current = isPlaying;
+
+  // Refs for WebSocket message handlers to avoid stale closures
+  const isRemoteControlActiveRef = useRef(isRemoteControlActive);
+  isRemoteControlActiveRef.current = isRemoteControlActive;
+  const selectedRemoteDeviceIdRef = useRef(selectedRemoteDeviceId);
+  selectedRemoteDeviceIdRef.current = selectedRemoteDeviceId;
+  const nextTrackRef = useRef(nextTrack);
+  nextTrackRef.current = nextTrack;
+  const prevTrackRef = useRef(prevTrack);
+  prevTrackRef.current = prevTrack;
+  const playTrackRef = useRef(playTrack);
+  playTrackRef.current = playTrack;
+  const togglePlayRef = useRef(togglePlay);
+  togglePlayRef.current = togglePlay;
+  const seekRef = useRef(seek);
+  seekRef.current = seek;
+  const setVolumeRef = useRef(setVolume);
+  setVolumeRef.current = setVolume;
+  const syncRemoteTrackChangeRef = useRef(syncRemoteTrackChange);
+  syncRemoteTrackChangeRef.current = syncRemoteTrackChange;
+  const currentTrackRef = useRef(currentTrack);
+  currentTrackRef.current = currentTrack;
 
   const broadcastPartySync = (
     action: string,
@@ -218,7 +241,6 @@ export const ConnectProvider: React.FC<{ children: React.ReactNode }> = ({ child
       const driftMs = Math.round(driftSeconds * 1000);
       setSyncDeltaMs(driftMs);
 
-      // Micro-pitch-preserving playback rate adjustments
       if (Math.abs(driftMs) <= 12) {
         setPlaybackRate(1.0);
       } else if (Math.abs(driftMs) > 160) {
@@ -226,10 +248,8 @@ export const ConnectProvider: React.FC<{ children: React.ReactNode }> = ({ child
         seek(Math.max(0, targetPos));
         setPlaybackRate(1.0);
       } else if (driftMs > 12) {
-        // Local audio is ahead of master -> slow down smoothly
         setPlaybackRate(0.992);
       } else if (driftMs < -12) {
-        // Local audio is behind master -> speed up smoothly
         setPlaybackRate(1.008);
       }
     }, 1200);
@@ -255,9 +275,14 @@ export const ConnectProvider: React.FC<{ children: React.ReactNode }> = ({ child
     );
   }, [onlineDevices, selectedRemoteDeviceId]);
 
+  const activeRemoteDeviceRef = useRef(activeRemoteDevice);
+  activeRemoteDeviceRef.current = activeRemoteDevice;
+
   const selectRemoteDevice = (deviceId: string) => {
     setSelectedRemoteDeviceId(deviceId);
+    selectedRemoteDeviceIdRef.current = deviceId;
     setIsRemoteControlActive(true);
+    isRemoteControlActiveRef.current = true;
   };
 
   // If this device is idle and another device is playing, auto-enable remote control
@@ -267,34 +292,57 @@ export const ConnectProvider: React.FC<{ children: React.ReactNode }> = ({ child
     }
   }, [activeRemoteDevice?.id, activeRemoteDevice?.is_playing]);
 
-  // If local device starts playing sound, disengage remote control
+  // If local device starts playing sound locally, disengage remote control
   useEffect(() => {
     if (isPlaying) {
       setIsRemoteControlActive(false);
     }
   }, [isPlaying]);
 
-  // Watchdog timer: If remote device position reaches duration, or finishes playing
-  const lastAdvanceTimeRef = useRef<number>(0);
+  // Keep local PlayerContext currentTrack synced if server auto-advanced activeRemoteDevice
   useEffect(() => {
-    if (!isRemoteControlActive || !activeRemoteDevice || !activeRemoteDevice.current_track) return;
-    const dur = activeRemoteDevice.current_track.duration_seconds || duration;
-    const pos = activeRemoteDevice.position_seconds || 0;
-    const now = Date.now();
-
-    // If within 1.5 seconds of the end and was playing
-    if (dur > 10 && pos >= dur - 1.5 && now - lastAdvanceTimeRef.current > 5000) {
-      lastAdvanceTimeRef.current = now;
-      console.log('Connect watchdog: remote device reached end of track, triggering nextTrack()');
-      nextTrack();
+    if (
+      isRemoteControlActive &&
+      activeRemoteDevice?.current_track &&
+      activeRemoteDevice.current_track.id &&
+      currentTrack?.id !== activeRemoteDevice.current_track.id
+    ) {
+      syncRemoteTrackChange?.(
+        activeRemoteDevice.current_track,
+        (activeRemoteDevice as any).queue_index,
+      );
     }
-  }, [activeRemoteDevice?.position_seconds, activeRemoteDevice?.is_playing, duration]);
+  }, [isRemoteControlActive, activeRemoteDevice?.current_track?.id]);
+
+  // Keep server-side Cast/DLNA queue synced whenever user modifies or shuffles the queue
+  useEffect(() => {
+    if (
+      isRemoteControlActive &&
+      activeRemoteDevice &&
+      (activeRemoteDevice.id.startsWith('cast_') || activeRemoteDevice.id.startsWith('dlna_')) &&
+      queue.length > 0
+    ) {
+      fetch('/api/v1/connect/command', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          target_id: activeRemoteDevice.id,
+          action: 'sync_queue',
+          data: { queue },
+          user_id: localStorage.getItem('audiohub_user_id') || undefined,
+        }),
+      }).catch(() => {});
+    }
+  }, [isRemoteControlActive, activeRemoteDevice?.id, queue]);
 
   // Intercept local play clicks across the entire app when controlling remotely
   useEffect(() => {
     if (isRemoteControlActive && activeRemoteDevice) {
       registerPlayInterceptor((track: Track, newQueue?: Track[]) => {
-        controlRemoteDevice(activeRemoteDevice.id, 'play_track', { track, queue: newQueue });
+        controlRemoteDevice(activeRemoteDevice.id, 'play_track', {
+          track,
+          queue: newQueue && newQueue.length > 0 ? newQueue : queue,
+        });
         return true; // handled remotely
       });
     } else {
@@ -303,7 +351,7 @@ export const ConnectProvider: React.FC<{ children: React.ReactNode }> = ({ child
     return () => {
       registerPlayInterceptor(null);
     };
-  }, [isRemoteControlActive, activeRemoteDevice?.id]);
+  }, [isRemoteControlActive, activeRemoteDevice?.id, queue]);
 
   // Send state update via WebSocket and REST
   const sendState = () => {
@@ -331,7 +379,6 @@ export const ConnectProvider: React.FC<{ children: React.ReactNode }> = ({ child
       );
     }
 
-    // Backup state via REST
     fetch('/api/v1/connect/state', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
@@ -392,8 +439,8 @@ export const ConnectProvider: React.FC<{ children: React.ReactNode }> = ({ child
                   ? detectDeviceTypeFromUa(navigator.userAgent)
                   : 'desktop',
               state: {
-                current_track: currentTrack,
-                is_playing: isPlaying,
+                current_track: currentTrackRef.current,
+                is_playing: isPlayingRef.current,
                 position_seconds: currentTime,
                 volume: volume,
               },
@@ -405,35 +452,67 @@ export const ConnectProvider: React.FC<{ children: React.ReactNode }> = ({ child
           try {
             const msg = JSON.parse(event.data);
             if (msg.type === 'device_list' && Array.isArray(msg.devices)) {
-              setOnlineDevices(
-                msg.devices.map((d: any) => ({
+              setOnlineDevices((prev) => {
+                const incoming = msg.devices.map((d: any) => ({
                   ...d,
                   is_current_device: d.id === currentDeviceId,
-                })),
-              );
+                }));
+                const incomingIds = new Set(incoming.map((d: any) => d.id));
+                // Preserve any Cast/DLNA devices if omitted from a partial broadcast
+                const preservedNetDevs = prev.filter(
+                  (d: any) => (d.is_cast || d.is_dlna) && !incomingIds.has(d.id),
+                );
+                return [...incoming, ...preservedNetDevs];
+              });
             } else if (msg.type === 'command') {
               const { action, data } = msg;
-              if (action === 'play' && !isPlayingRef.current) togglePlay();
-              else if (action === 'pause' && isPlayingRef.current) togglePlay();
-              else if (action === 'toggle_play') togglePlay();
-              else if (action === 'seek' && typeof data?.position === 'number') seek(data.position);
+              if (action === 'play' && !isPlayingRef.current) togglePlayRef.current();
+              else if (action === 'pause' && isPlayingRef.current) togglePlayRef.current();
+              else if (action === 'toggle_play') togglePlayRef.current();
+              else if (action === 'seek' && typeof data?.position === 'number')
+                seekRef.current(data.position);
               else if (action === 'set_volume' && typeof data?.volume === 'number')
-                setVolume(data.volume);
-              else if (action === 'next') nextTrack();
-              else if (action === 'prev') prevTrack();
+                setVolumeRef.current(data.volume);
+              else if (action === 'next') nextTrackRef.current();
+              else if (action === 'prev') prevTrackRef.current();
               else if (action === 'play_track' && data?.track) {
-                playTrack(data.track, data.queue || undefined);
+                playTrackRef.current(data.track, data.queue || undefined);
+              }
+            } else if (msg.type === 'remote_track_changed') {
+              const targetId = msg.target_id;
+              const nextTrackObj = msg.track;
+              if (nextTrackObj) {
+                setOnlineDevices((prev) =>
+                  prev.map((d) =>
+                    d.id === targetId
+                      ? {
+                          ...d,
+                          current_track: nextTrackObj,
+                          is_playing: true,
+                          is_active: true,
+                          position_seconds: 0,
+                          duration_seconds:
+                            nextTrackObj.duration_seconds || d.duration_seconds || 0,
+                        }
+                      : d,
+                  ),
+                );
+                if (
+                  isRemoteControlActiveRef.current ||
+                  selectedRemoteDeviceIdRef.current === targetId ||
+                  activeRemoteDeviceRef.current?.id === targetId
+                ) {
+                  syncRemoteTrackChangeRef.current?.(nextTrackObj, msg.queue_index, msg.queue);
+                }
               }
             } else if (msg.type === 'remote_track_ended') {
               const targetId = msg.target_id;
-              console.log('Connect: Received remote_track_ended for device', targetId);
-              // If controlling this device or playing through it, automatically play next track
               if (
-                isRemoteControlActive ||
-                selectedRemoteDeviceId === targetId ||
-                activeRemoteDevice?.id === targetId
+                isRemoteControlActiveRef.current ||
+                selectedRemoteDeviceIdRef.current === targetId ||
+                activeRemoteDeviceRef.current?.id === targetId
               ) {
-                nextTrack();
+                nextTrackRef.current();
               }
             } else if (msg.type === 'time_pong') {
               if (typeof msg.client_t0 === 'number' && typeof msg.server_time === 'number') {
@@ -449,7 +528,7 @@ export const ConnectProvider: React.FC<{ children: React.ReactNode }> = ({ child
                   scheduled_start,
                 } = msg;
                 if (action === 'pause') {
-                  if (isPlayingRef.current) togglePlay();
+                  if (isPlayingRef.current) togglePlayRef.current();
                   partyMasterStateRef.current = null;
                   setSyncDeltaMs(0);
                   setPlaybackRate(1.0);
@@ -464,25 +543,25 @@ export const ConnectProvider: React.FC<{ children: React.ReactNode }> = ({ child
                     track: incomingTrack || null,
                   };
 
-                  if (incomingTrack && currentTrack?.id !== incomingTrack.id) {
-                    playTrack(incomingTrack);
+                  if (incomingTrack && currentTrackRef.current?.id !== incomingTrack.id) {
+                    playTrackRef.current(incomingTrack);
                   }
 
                   const now = timeSync.getNow();
                   const delayMs = (scheduledStart - now) * 1000;
 
                   if (delayMs > 0) {
-                    seek(targetPos);
+                    seekRef.current(targetPos);
                     setTimeout(() => {
                       if (isPartyModeRef.current && !isPlayingRef.current) {
-                        togglePlay();
+                        togglePlayRef.current();
                       }
                     }, delayMs);
                   } else {
                     const catchup = targetPos + Math.abs(delayMs / 1000);
-                    seek(catchup);
+                    seekRef.current(catchup);
                     if (!isPlayingRef.current) {
-                      togglePlay();
+                      togglePlayRef.current();
                     }
                   }
                 }
@@ -511,8 +590,8 @@ export const ConnectProvider: React.FC<{ children: React.ReactNode }> = ({ child
     connectWs();
     refreshDevices();
 
-    // Polling backup every 5s for ultra-reliable device tracking
-    const pollInterval = setInterval(refreshDevices, 5000);
+    // Polling backup every 3s for responsive remote device progress & state tracking
+    const pollInterval = setInterval(refreshDevices, 3000);
 
     // Heartbeat ping & NTP time sync every 20s
     const pingInterval = setInterval(() => {
@@ -569,13 +648,23 @@ export const ConnectProvider: React.FC<{ children: React.ReactNode }> = ({ child
       prev.map((d) => {
         if (d.id === targetDeviceId) {
           const next = { ...d };
-          if (action === 'toggle_play') next.is_playing = !next.is_playing;
-          if (action === 'play') next.is_playing = true;
-          if (action === 'pause') next.is_playing = false;
-          if (action === 'seek' && typeof data?.position === 'number')
+          if (action === 'play_track' && data?.track) {
+            next.current_track = data.track;
+            next.is_playing = true;
+            next.is_active = true;
+            next.position_seconds = typeof data.position === 'number' ? data.position : 0;
+            next.duration_seconds = data.track.duration_seconds || next.duration_seconds || 0;
+          } else if (action === 'toggle_play') {
+            next.is_playing = !next.is_playing;
+          } else if (action === 'play') {
+            next.is_playing = true;
+          } else if (action === 'pause') {
+            next.is_playing = false;
+          } else if (action === 'seek' && typeof data?.position === 'number') {
             next.position_seconds = data.position;
-          if (action === 'set_volume' && typeof data?.volume === 'number')
+          } else if (action === 'set_volume' && typeof data?.volume === 'number') {
             next.volume = data.volume;
+          }
           return next;
         }
         return d;
@@ -601,12 +690,21 @@ export const ConnectProvider: React.FC<{ children: React.ReactNode }> = ({ child
 
   const remoteNext = () => {
     if (!activeRemoteDevice) return;
-    controlRemoteDevice(activeRemoteDevice.id, 'next');
+    if (activeRemoteDevice.id.startsWith('cast_') || activeRemoteDevice.id.startsWith('dlna_')) {
+      // Advance local queue & immediately dispatch play_track to Cast/DLNA speaker
+      nextTrack();
+    } else {
+      controlRemoteDevice(activeRemoteDevice.id, 'next');
+    }
   };
 
   const remotePrev = () => {
     if (!activeRemoteDevice) return;
-    controlRemoteDevice(activeRemoteDevice.id, 'prev');
+    if (activeRemoteDevice.id.startsWith('cast_') || activeRemoteDevice.id.startsWith('dlna_')) {
+      prevTrack();
+    } else {
+      controlRemoteDevice(activeRemoteDevice.id, 'prev');
+    }
   };
 
   const remoteSeek = (position: number) => {
@@ -621,7 +719,10 @@ export const ConnectProvider: React.FC<{ children: React.ReactNode }> = ({ child
 
   const remotePlayTrack = (track: Track, newQueue?: Track[]) => {
     if (activeRemoteDevice) {
-      controlRemoteDevice(activeRemoteDevice.id, 'play_track', { track, queue: newQueue });
+      controlRemoteDevice(activeRemoteDevice.id, 'play_track', {
+        track,
+        queue: newQueue && newQueue.length > 0 ? newQueue : queue,
+      });
     } else {
       playTrack(track, newQueue);
     }
@@ -632,11 +733,16 @@ export const ConnectProvider: React.FC<{ children: React.ReactNode }> = ({ child
     const targetTrack = activeRemoteDevice.current_track;
     const targetTime = activeRemoteDevice.position_seconds || 0;
 
-    // Pause remote laptop
+    // Pause remote speaker/device
     controlRemoteDevice(activeRemoteDevice.id, 'pause');
 
-    // Start playing locally on this phone
+    // Start playing locally on this device
     setIsRemoteControlActive(false);
+    isRemoteControlActiveRef.current = false;
+    setSelectedRemoteDeviceId(null);
+    selectedRemoteDeviceIdRef.current = null;
+    registerPlayInterceptor(null);
+
     playTrack(targetTrack);
     if (targetTime > 0) {
       setTimeout(() => seek(targetTime), 250);
@@ -666,6 +772,16 @@ export const ConnectProvider: React.FC<{ children: React.ReactNode }> = ({ child
       return;
     }
 
+    // Pause locally first so local isPlaying becomes false before engaging remote control
+    if (isPlaying) {
+      togglePlay();
+    }
+
+    // Select remote device so phone controls it
+    selectRemoteDevice(targetDeviceId);
+
+    const activeQueue = queue && queue.length > 0 ? queue : [currentTrack];
+
     if (wsRef.current && wsRef.current.readyState === WebSocket.OPEN) {
       wsRef.current.send(
         JSON.stringify({
@@ -675,26 +791,18 @@ export const ConnectProvider: React.FC<{ children: React.ReactNode }> = ({ child
             track: currentTrack,
             position_seconds: currentTime,
             is_playing: true,
-            queue: queue,
+            queue: activeQueue,
           },
         }),
       );
     }
 
-    // Trigger via REST command for DLNA and network devices
+    // Trigger via REST command for Cast, DLNA, and network devices (including full queue!)
     controlRemoteDevice(targetDeviceId, 'play_track', {
       track: currentTrack,
       position: currentTime,
-      queue: queue,
+      queue: activeQueue,
     });
-
-    // Select remote device so phone controls it
-    selectRemoteDevice(targetDeviceId);
-
-    // Pause locally once transferred
-    if (isPlaying) {
-      togglePlay();
-    }
   };
 
   return (

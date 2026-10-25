@@ -3,6 +3,7 @@ import json
 import logging
 from typing import Dict, Any, Optional
 from fastapi import APIRouter, WebSocket, WebSocketDisconnect, Query
+from pydantic import BaseModel
 
 from ...database import SessionLocal
 from ...models import User
@@ -15,8 +16,25 @@ router = APIRouter()
 _connected_devices: Dict[str, Dict[str, Dict[str, Any]]] = {}
 _room_subscribers: Dict[str, Dict[str, Dict[str, Any]]] = {}
 
+
+def _get_cached_network_devices() -> list:
+    """Returns currently known DLNA and Google Cast devices without blocking on a network scan."""
+    net_devs = []
+    try:
+        from ...services.dlna_service import dlna_service
+        net_devs.extend([d.to_dict() for d in dlna_service.devices.values()])
+    except Exception:
+        pass
+    try:
+        from ...services.cast_service import cast_service
+        net_devs.extend([d.to_dict() for d in cast_service.devices.values()])
+    except Exception:
+        pass
+    return net_devs
+
+
 async def broadcast_device_list(user_id: str):
-    """Broadcasts current active devices to all connected sockets of this user."""
+    """Broadcasts current active devices (including Cast & DLNA speakers) to all connected sockets of this user."""
     if user_id not in _connected_devices:
         return
 
@@ -35,8 +53,12 @@ async def broadcast_device_list(user_id: str):
             "current_track": state.get("current_track"),
             "is_playing": state.get("is_playing", False),
             "position_seconds": state.get("position_seconds", 0),
+            "duration_seconds": state.get("duration", 0),
             "last_seen": dev_data.get("last_seen", now),
         })
+
+    # Always include discovered Cast & DLNA devices so WebSocket broadcasts never wipe them out!
+    devices.extend(_get_cached_network_devices())
 
     payload = {
         "type": "device_list",
@@ -57,6 +79,7 @@ async def broadcast_device_list(user_id: str):
         if dev_id in _connected_devices[user_id]:
             del _connected_devices[user_id][dev_id]
 
+
 async def notify_user_connect(user_id: str, message_type: str, data: dict):
     """Sends a targeted real-time message to all connected client devices of this user."""
     if user_id not in _connected_devices:
@@ -74,6 +97,7 @@ async def notify_user_connect(user_id: str, message_type: str, data: dict):
         if dev_id in _connected_devices[user_id]:
             del _connected_devices[user_id][dev_id]
 
+
 @router.websocket("/ws")
 async def connect_websocket(websocket: WebSocket, user_id: Optional[str] = Query(None)):
     """
@@ -84,7 +108,6 @@ async def connect_websocket(websocket: WebSocket, user_id: Optional[str] = Query
     # Authenticate user
     current_user_id = user_id
     if not current_user_id:
-        # Fallback to super_admin or first active user in DB
         db = SessionLocal()
         try:
             admin = db.query(User).filter(User.role == "super_admin").first()
@@ -207,7 +230,6 @@ async def connect_websocket(websocket: WebSocket, user_id: Optional[str] = Query
                 sync_json = json.dumps(sync_payload)
                 dispatched_ids = {assigned_device_id}
 
-                # 1. Broadcast to all devices in the collaborative room (even across different user accounts!)
                 if room_code and room_code in _room_subscribers:
                     for r_dev_id, r_dev_data in list(_room_subscribers[room_code].items()):
                         if r_dev_id not in dispatched_ids and r_dev_data.get("ws"):
@@ -217,7 +239,6 @@ async def connect_websocket(websocket: WebSocket, user_id: Optional[str] = Query
                             except Exception:
                                 pass
 
-                # 2. Broadcast to all devices under current user account
                 for dev_id, dev_data in _connected_devices.get(current_user_id, {}).items():
                     if dev_id not in dispatched_ids and dev_data.get("ws"):
                         try:
@@ -244,13 +265,12 @@ async def connect_websocket(websocket: WebSocket, user_id: Optional[str] = Query
                 await broadcast_device_list(current_user_id)
 
 
-from pydantic import BaseModel
-
 class RemoteCommandRequest(BaseModel):
     target_id: str
     action: str
     data: Optional[Dict[str, Any]] = None
     user_id: Optional[str] = None
+
 
 class DeviceStateRequest(BaseModel):
     device_id: str
@@ -267,7 +287,6 @@ async def get_online_devices(user_id: Optional[str] = Query(None)):
     devices = []
     now = time.time()
     if target_user in _connected_devices:
-        # Purge stale devices inactive for > 60 seconds
         for dev_id, dev_data in list(_connected_devices[target_user].items()):
             if now - dev_data.get("last_seen", now) > 60:
                 del _connected_devices[target_user][dev_id]
@@ -285,10 +304,10 @@ async def get_online_devices(user_id: Optional[str] = Query(None)):
                 "current_track": state.get("current_track"),
                 "is_playing": state.get("is_playing", False),
                 "position_seconds": state.get("position_seconds", 0),
+                "duration_seconds": state.get("duration", 0),
                 "last_seen": dev_data.get("last_seen", now),
             })
 
-    # Include discovered Smart TVs & DLNA speakers on home network
     try:
         from ...services.dlna_service import dlna_service
         dlna_devs = await dlna_service.scan_devices()
@@ -296,7 +315,6 @@ async def get_online_devices(user_id: Optional[str] = Query(None)):
     except Exception as e:
         logger.debug(f"DLNA device scan error: {e}")
 
-    # Include discovered Google Cast devices (Nest Audio, Nest Hub, Chromecast)
     try:
         from ...services.cast_service import cast_service
         cast_devs = await cast_service.scan_devices()
@@ -381,8 +399,24 @@ async def send_command(payload: RemoteCommandRequest):
                         artist=track.get("artist", "AudioHub"),
                         album=track.get("album"),
                         cover_url=track.get("cover_url"),
-                        position_seconds=int(data.get("position", 0))
+                        position_seconds=int(data.get("position", 0)),
+                        duration_seconds=int(track.get("duration_seconds") or 0),
+                        queue=data.get("queue"),
+                        user_id=target_user if target_user != "anonymous" else None,
                     )
+            elif action == "sync_queue":
+                dev = dlna_service.devices.get(payload.target_id)
+                if dev and isinstance(data.get("queue"), list):
+                    dev.queue = data["queue"]
+                    if dev.current_track:
+                        idx = next((i for i, t in enumerate(dev.queue) if t.get("id") == dev.current_track.get("id")), -1)
+                        if idx >= 0:
+                            dev.queue_index = idx
+                    success = True
+            elif action == "next":
+                success = await dlna_service.play_next(payload.target_id)
+            elif action == "prev":
+                success = await dlna_service.play_prev(payload.target_id)
             elif action == "pause":
                 success = await dlna_service.pause(payload.target_id)
             elif action in ["play", "resume"]:
@@ -405,7 +439,7 @@ async def send_command(payload: RemoteCommandRequest):
             logger.error(f"DLNA remote command error: {e}")
             return {"status": "error", "detail": str(e)}
 
-    # Route to Google Cast device (Nest Audio, Nest Hub, Chromecast)
+    # Route to Google Cast device (Nest Audio, Nest Hub, Kitchen Clock, Chromecast)
     elif payload.target_id.startswith("cast_"):
         try:
             from ...services.cast_service import cast_service
@@ -424,8 +458,24 @@ async def send_command(payload: RemoteCommandRequest):
                         artist=track.get("artist", "AudioHub"),
                         album=track.get("album"),
                         cover_url=track.get("cover_url"),
-                        position_seconds=int(data.get("position", 0))
+                        position_seconds=int(data.get("position", 0)),
+                        duration_seconds=int(track.get("duration_seconds") or 0),
+                        queue=data.get("queue"),
+                        user_id=target_user if target_user != "anonymous" else None,
                     )
+            elif action == "sync_queue":
+                dev = cast_service.devices.get(payload.target_id)
+                if dev and isinstance(data.get("queue"), list):
+                    dev.queue = data["queue"]
+                    if dev.current_track:
+                        idx = next((i for i, t in enumerate(dev.queue) if t.get("id") == dev.current_track.get("id")), -1)
+                        if idx >= 0:
+                            dev.queue_index = idx
+                    success = True
+            elif action == "next":
+                success = await cast_service.play_next(payload.target_id)
+            elif action == "prev":
+                success = await cast_service.play_prev(payload.target_id)
             elif action == "launch_tv":
                 success = await cast_service.launch_custom_view(payload.target_id)
             elif action == "pause":
@@ -459,7 +509,6 @@ async def send_command(payload: RemoteCommandRequest):
         action = payload.action
         data = payload.data or {}
 
-        # Update in-memory state on server
         if action == "toggle_play":
             state["is_playing"] = not state.get("is_playing", False)
         elif action == "play":
@@ -504,7 +553,7 @@ class PartyBroadcastRequest(BaseModel):
     user_id: Optional[str] = None
     room_code: Optional[str] = None
     from_device_id: Optional[str] = None
-    action: str = "play"  # "play", "pause", "seek", "track"
+    action: str = "play"
     scheduled_start: Optional[float] = None
     track: Optional[Dict[str, Any]] = None
     position: Optional[float] = 0.0
@@ -522,7 +571,7 @@ async def broadcast_party_sync(payload: PartyBroadcastRequest):
     sync_payload = {
         "type": "party_sync",
         "from_device_id": payload.from_device_id,
-        "action": payload.action,
+        "action": action if (action := payload.action) else "play",
         "scheduled_start": scheduled_start,
         "track": payload.track,
         "position": payload.position,
@@ -535,7 +584,6 @@ async def broadcast_party_sync(payload: PartyBroadcastRequest):
     if payload.from_device_id:
         dispatched_ids.add(payload.from_device_id)
 
-    # 1. Room-level broadcast (cross-account / family participants)
     if rcode and rcode in _room_subscribers:
         for r_dev_id, r_dev_data in list(_room_subscribers[rcode].items()):
             if r_dev_id not in dispatched_ids and r_dev_data.get("ws"):
@@ -545,7 +593,6 @@ async def broadcast_party_sync(payload: PartyBroadcastRequest):
                 except Exception:
                     pass
 
-    # 2. User-level broadcast
     if target_user in _connected_devices:
         for dev_id, dev_data in _connected_devices[target_user].items():
             if dev_id not in dispatched_ids and dev_data.get("ws"):
@@ -565,8 +612,8 @@ async def broadcast_party_sync(payload: PartyBroadcastRequest):
 
 async def broadcast_remote_track_ended(target_id: str):
     """
-    Broadcasts remote_track_ended event to all connected clients when a Cast/DLNA device finishes playback.
-    Allows phones and control clients to immediately advance queue and play the next song.
+    Broadcasts remote_track_ended event to all connected clients when a Cast/DLNA device finishes playback
+    and has no server-side queue remaining.
     """
     logger.info(f"Broadcasting remote_track_ended for device: {target_id}")
     payload = {
@@ -587,11 +634,47 @@ async def broadcast_remote_track_ended(target_id: str):
             if dev_id in _connected_devices.get(u_id, {}):
                 del _connected_devices[u_id][dev_id]
 
-# Wire cast_service callback
+
+async def broadcast_remote_track_changed(target_id: str, track: dict, queue_index: int, queue: list):
+    """
+    Broadcasts remote_track_changed and updated device_list when the server auto-advances
+    a Cast/DLNA speaker to the next song in its queue.
+    """
+    logger.info(f"Broadcasting remote_track_changed for {target_id} -> {track.get('title')}")
+    payload = {
+        "type": "remote_track_changed",
+        "target_id": target_id,
+        "track": track,
+        "queue_index": queue_index,
+        "queue": queue,
+    }
+    msg_str = json.dumps(payload)
+    for u_id, devices in list(_connected_devices.items()):
+        dead_devices = []
+        for dev_id, dev_data in list(devices.items()):
+            ws = dev_data.get("ws")
+            if ws:
+                try:
+                    await ws.send_text(msg_str)
+                except Exception:
+                    dead_devices.append(dev_id)
+        for dev_id in dead_devices:
+            if dev_id in _connected_devices.get(u_id, {}):
+                del _connected_devices[u_id][dev_id]
+        await broadcast_device_list(u_id)
+
+
+# Wire cast_service & dlna_service callbacks
 try:
     from ...services.cast_service import cast_service
     cast_service.on_track_ended_callback = broadcast_remote_track_ended
+    cast_service.on_track_changed_callback = broadcast_remote_track_changed
 except Exception as e:
-    logger.warning(f"Error wiring cast_service.on_track_ended_callback: {e}")
+    logger.warning(f"Error wiring cast_service callbacks: {e}")
 
-
+try:
+    from ...services.dlna_service import dlna_service
+    dlna_service.on_track_ended_callback = broadcast_remote_track_ended
+    dlna_service.on_track_changed_callback = broadcast_remote_track_changed
+except Exception as e:
+    logger.warning(f"Error wiring dlna_service callbacks: {e}")

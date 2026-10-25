@@ -169,6 +169,7 @@ interface PlayerContextType {
   registerPlayInterceptor: (
     fn: ((track: Track, newQueue?: Track[], context?: PlaybackContext) => boolean) | null,
   ) => void;
+  syncRemoteTrackChange: (track: Track, queueIdx?: number, newQueue?: Track[]) => void;
 
   // Synchronized Speaker Group Playback Rate
   setPlaybackRate: (rate: number) => void;
@@ -344,6 +345,32 @@ export const PlayerProvider: React.FC<{ children: React.ReactNode }> = ({ childr
   const registerPlayInterceptor = useCallback(
     (fn: ((track: Track, newQueue?: Track[], context?: PlaybackContext) => boolean) | null) => {
       playInterceptorRef.current = fn;
+    },
+    [],
+  );
+
+  const syncRemoteTrackChange = useCallback(
+    (track: Track, queueIdx?: number, newQueue?: Track[]) => {
+      if (!track) return;
+      if (Array.isArray(newQueue) && newQueue.length > 0) {
+        setQueue(newQueue);
+        queueRef.current = newQueue;
+      }
+      if (typeof queueIdx === 'number' && queueIdx >= 0) {
+        setQueueIndex(queueIdx);
+        queueIndexRef.current = queueIdx;
+      } else {
+        const found = queueRef.current.findIndex((t) => t.id === track.id);
+        if (found >= 0) {
+          setQueueIndex(found);
+          queueIndexRef.current = found;
+        }
+      }
+      setCurrentTrack(track);
+      currentTrackRef.current = track;
+      setCurrentTime(0);
+      currentTimeRef.current = 0;
+      setDuration(track.duration_seconds || 0);
     },
     [],
   );
@@ -634,7 +661,15 @@ export const PlayerProvider: React.FC<{ children: React.ReactNode }> = ({ childr
     castPlayOrPause,
     castSeek,
     castSetVolume,
+    registerCastTrackEndedHandler,
   } = useCast();
+
+  useEffect(() => {
+    if (registerCastTrackEndedHandler) {
+      registerCastTrackEndedHandler(() => handleTrackEndedRef.current());
+      return () => registerCastTrackEndedHandler(null);
+    }
+  }, [registerCastTrackEndedHandler]);
 
   // Audio Device Selection & Connect Modal
   const [showDeviceModal, setShowDeviceModal] = useState(false);
@@ -1987,10 +2022,12 @@ export const PlayerProvider: React.FC<{ children: React.ReactNode }> = ({ childr
     setDuration(track.duration_seconds || 0);
 
     if (playInterceptorRef.current) {
-      setIsPlaying(true);
-      isPlayingRef.current = true;
+      if (deckARef.current) deckARef.current.pause();
+      if (deckBRef.current) deckBRef.current.pause();
+      setIsPlaying(false);
+      isPlayingRef.current = false;
       savePlaybackSession(true);
-      const handled = playInterceptorRef.current(track, newQueue || queueRef.current, context);
+      const handled = playInterceptorRef.current(track, queueRef.current, context);
       if (handled) return;
     }
 
@@ -2349,7 +2386,7 @@ export const PlayerProvider: React.FC<{ children: React.ReactNode }> = ({ childr
     if (playInterceptorRef.current || isCastConnected) {
       setQueueIndex(nextIdx);
       queueIndexRef.current = nextIdx;
-      playTrack(nextSong, q, playbackContextRef.current || undefined);
+      playTrack(nextSong, undefined, playbackContextRef.current || undefined);
     } else if (crossfadeDurationRef.current > 0) {
       triggerManualFadeToNext(nextSong, nextIdx);
     } else {
@@ -2396,7 +2433,7 @@ export const PlayerProvider: React.FC<{ children: React.ReactNode }> = ({ childr
     if (playInterceptorRef.current || isCastConnected) {
       setQueueIndex(prevIdx);
       queueIndexRef.current = prevIdx;
-      playTrack(prevSong, q, playbackContextRef.current || undefined);
+      playTrack(prevSong, undefined, playbackContextRef.current || undefined);
     } else {
       advanceDirectToTrack(prevSong, prevIdx);
     }
@@ -2723,6 +2760,7 @@ export const PlayerProvider: React.FC<{ children: React.ReactNode }> = ({ childr
 
         // Remote Interceptor
         registerPlayInterceptor,
+        syncRemoteTrackChange,
 
         // Synchronized Speaker Group Playback Rate
         setPlaybackRate,

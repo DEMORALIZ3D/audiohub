@@ -4,6 +4,7 @@ import logging
 import os
 import socket
 import time
+import urllib.parse
 import uuid
 from typing import Dict, List, Optional, Any
 import httpx
@@ -42,21 +43,36 @@ class CastDevice:
         self.device_type = "tv" if has_screen else "speaker"
         self.is_playing = False
         self.current_track: Optional[Dict[str, Any]] = None
-        self.position_seconds = 0
-        self.volume = 0.8
-        self.last_seen = time.time()
+        self.position_seconds: float = 0.0
+        self.duration_seconds: float = 0.0
+        self.volume: float = 0.8
+        self.last_seen: float = time.time()
+        self.queue: List[Dict[str, Any]] = []
+        self.queue_index: int = 0
+        self.user_id: Optional[str] = None
+        self.started_at: float = 0.0
+        self.base_position: float = 0.0
+        self.last_advance_at: float = 0.0
+        self.is_loading: bool = False
+        self.manually_stopped: bool = False
 
     def to_dict(self) -> Dict[str, Any]:
+        dur = self.duration_seconds
+        if not dur and self.current_track:
+            dur = float(self.current_track.get("duration_seconds") or 0)
         return {
             "id": self.id,
             "name": self.name,
             "device_type": self.device_type,
-            "is_active": self.is_playing,
+            "is_active": self.is_playing or bool(self.current_track),
             "is_current_device": False,
             "volume": self.volume,
             "current_track": self.current_track,
             "is_playing": self.is_playing,
-            "position_seconds": self.position_seconds,
+            "position_seconds": round(self.position_seconds, 1),
+            "duration_seconds": round(dur, 1),
+            "queue_index": self.queue_index,
+            "queue_length": len(self.queue),
             "last_seen": self.last_seen,
             "is_cast": True,
             "has_screen": self.has_screen,
@@ -79,31 +95,66 @@ class CastMediaListener:
         state = getattr(status, "player_state", None)
         idle_reason = getattr(status, "idle_reason", None)
         current_time = getattr(status, "current_time", None)
+        duration = getattr(status, "duration", None)
 
-        if current_time is not None:
-            dev.position_seconds = current_time
+        if duration and float(duration) > 0:
+            dev.duration_seconds = float(duration)
+            if dev.current_track and not dev.current_track.get("duration_seconds"):
+                dev.current_track["duration_seconds"] = int(float(duration))
+
+        if current_time is not None and float(current_time) >= 0:
+            # Avoid resetting position to 0 right as IDLE/FINISHED fires
+            if state != "IDLE":
+                dev.base_position = float(current_time)
+                dev.position_seconds = float(current_time)
+                dev.started_at = time.time()
 
         if state == "PLAYING":
             dev.is_playing = True
+            dev.is_loading = False
+            dev.manually_stopped = False
+            if dev.started_at == 0.0:
+                dev.started_at = time.time()
+        elif state == "BUFFERING":
+            dev.is_playing = True
         elif state == "PAUSED":
+            if dev.is_playing and dev.started_at > 0:
+                dev.base_position = dev.position_seconds
             dev.is_playing = False
         elif state == "IDLE":
+            # Ignore initial IDLE statuses while a new track is actively being loaded
+            if dev.is_loading and (time.time() - dev.started_at) < 6.0:
+                return
+
+            was_playing = self._last_state in ("PLAYING", "BUFFERING") or dev.is_playing
             dev.is_playing = False
-            if idle_reason == "FINISHED" or (self._last_state == "PLAYING" and idle_reason != "INTERRUPTED"):
-                logger.info(f"Cast device {dev.name} ({self.dev_id}) finished track playback (reason: {idle_reason}).")
-                if self.service.on_track_ended_callback and self.service.loop and not self.service.loop.is_closed():
-                    try:
-                        asyncio.run_coroutine_threadsafe(
-                            self.service.on_track_ended_callback(self.dev_id),
-                            self.service.loop
-                        )
-                    except Exception as e:
-                        logger.warning(f"Error calling on_track_ended_callback: {e}")
+
+            played_elapsed = (time.time() - dev.started_at) if dev.started_at > 0 else 0.0
+            finished_naturally = (
+                idle_reason == "FINISHED"
+                or (
+                    was_playing
+                    and not dev.manually_stopped
+                    and idle_reason not in ("INTERRUPTED", "CANCELLED", "ERROR")
+                    and played_elapsed > 5.0
+                )
+            )
+            if finished_naturally:
+                logger.info(
+                    f"Cast device {dev.name} ({self.dev_id}) finished track playback "
+                    f"(reason: {idle_reason}, elapsed: {played_elapsed:.1f}s)."
+                )
+                self.service.schedule_track_finished(self.dev_id)
 
         self._last_state = state
 
     def load_media_failed(self, queue_item_id, error_code):
         logger.warning(f"Cast device {self.dev_id} load media failed: code {error_code}")
+        dev = self.service.devices.get(self.dev_id)
+        if dev:
+            dev.is_loading = False
+            # If a track failed to load on Cast, automatically skip to the next track in queue
+            self.service.schedule_track_finished(self.dev_id)
 
 
 def _detect_lan_host() -> str:
@@ -129,12 +180,286 @@ class CastService:
         self.lan_host = _detect_lan_host()
         self.lan_port = int(os.getenv("PORT", "4533"))
         self._cast_clients: Dict[str, Any] = {}
+        self._listeners_attached: set = set()
         self.loop: Optional[asyncio.AbstractEventLoop] = None
         self.on_track_ended_callback: Optional[Any] = None
+        self.on_track_changed_callback: Optional[Any] = None
+        self._monitor_task: Optional[asyncio.Task] = None
 
     def _determine_has_screen(self, name: str, model_name: str) -> bool:
         combined = f"{name} {model_name}".lower()
         return any(k in combined for k in SCREEN_KEYWORDS)
+
+    def _ensure_monitor_running(self):
+        try:
+            loop = asyncio.get_running_loop()
+            self.loop = loop
+            if self._monitor_task is None or self._monitor_task.done():
+                self._monitor_task = loop.create_task(self._monitor_loop())
+        except Exception:
+            pass
+
+    async def _monitor_loop(self):
+        """
+        Background loop that tracks playback progress on active Cast devices,
+        keeps position_seconds accurate for connected PWA remotes, and guarantees
+        next-track advancement even if a Cast socket drops an IDLE event.
+        """
+        while True:
+            await asyncio.sleep(1.5)
+            try:
+                any_active = False
+                now = time.time()
+                for dev_id, dev in list(self.devices.items()):
+                    if not dev.is_playing or not dev.current_track:
+                        continue
+                    any_active = True
+
+                    if dev.is_loading and (now - dev.started_at) > 6.0:
+                        dev.is_loading = False
+
+                    if dev.started_at > 0 and not dev.is_loading:
+                        elapsed = max(0.0, now - dev.started_at)
+                        est_pos = dev.base_position + elapsed
+                        dur = dev.duration_seconds or float(dev.current_track.get("duration_seconds") or 0)
+                        if dur > 0:
+                            dev.position_seconds = min(est_pos, dur)
+                        else:
+                            dev.position_seconds = est_pos
+
+                        # Check live pychromecast media_controller status if available
+                        cast = self._cast_clients.get(dev_id)
+                        if cast and getattr(cast, "media_controller", None):
+                            st = cast.media_controller.status
+                            if st:
+                                st_dur = getattr(st, "duration", None)
+                                if st_dur and float(st_dur) > 0:
+                                    dev.duration_seconds = float(st_dur)
+                                    dur = dev.duration_seconds
+                                st_state = getattr(st, "player_state", None)
+                                st_idle = getattr(st, "idle_reason", None)
+                                if (
+                                    st_state == "IDLE"
+                                    and not dev.is_loading
+                                    and not dev.manually_stopped
+                                    and elapsed > 6.0
+                                    and (
+                                        st_idle == "FINISHED"
+                                        or (dur > 10 and est_pos >= dur - 4.0)
+                                    )
+                                ):
+                                    logger.info(f"Cast monitor detected track completion on {dev.name} ({dev_id}).")
+                                    await self.handle_track_finished(dev_id)
+                                    continue
+
+                        # Duration watchdog fallback if Chromecast never emitted IDLE packet
+                        if dur > 15 and est_pos >= dur + 2.5 and not dev.manually_stopped:
+                            logger.info(
+                                f"Cast duration watchdog advancing {dev.name} ({dev_id}) "
+                                f"at {est_pos:.1f}s / {dur:.1f}s."
+                            )
+                            await self.handle_track_finished(dev_id)
+
+                if not any_active:
+                    return
+            except Exception as e:
+                logger.debug(f"Cast monitor loop warning: {e}")
+
+    def schedule_track_finished(self, dev_id: str):
+        if self.loop and not self.loop.is_closed():
+            try:
+                asyncio.run_coroutine_threadsafe(self.handle_track_finished(dev_id), self.loop)
+            except Exception as e:
+                logger.warning(f"Error scheduling handle_track_finished: {e}")
+
+    async def _fetch_autoplay_tracks(self, seed_track: Dict[str, Any], existing_ids: set) -> List[Dict[str, Any]]:
+        """Fetches related tracks on the server when a Cast device reaches the end of its queue."""
+        try:
+            from .metadata import deezer_client
+            from .youtube_music import ytmusic_client
+
+            artist = (seed_track.get("artist") or "").strip()
+            title = (seed_track.get("title") or "").strip()
+            query = f"{artist} {title}".strip() or artist or "top hits"
+
+            candidates: List[Dict[str, Any]] = []
+            try:
+                yt_tracks = await ytmusic_client.search_tracks(query, limit=12)
+                if yt_tracks:
+                    candidates.extend(yt_tracks)
+            except Exception:
+                pass
+
+            if len(candidates) < 5 and artist:
+                try:
+                    dz_res = await deezer_client.search(artist, limit=12)
+                    candidates.extend(dz_res.get("tracks", []))
+                except Exception:
+                    pass
+
+            added = []
+            for t in candidates:
+                tid = t.get("id")
+                if tid and tid not in existing_ids:
+                    existing_ids.add(tid)
+                    added.append(t)
+                if len(added) >= 8:
+                    break
+            return added
+        except Exception as e:
+            logger.warning(f"Cast autoplay fetch failed: {e}")
+            return []
+
+    async def _prefetch_upcoming(self, dev: CastDevice):
+        """Pre-resolves and caches the next 2 tracks in the Cast device's queue for instant transitions."""
+        try:
+            from ..database import SessionLocal
+            from ..models import Track
+            from .audio_streamer import audio_streamer
+
+            if not dev.queue:
+                return
+
+            upcoming = dev.queue[dev.queue_index + 1 : dev.queue_index + 3]
+            if not upcoming:
+                return
+
+            upcoming_ids = []
+            db = SessionLocal()
+            try:
+                for item in upcoming:
+                    tid = item.get("id")
+                    if not tid:
+                        continue
+                    upcoming_ids.append(tid)
+                    existing = db.query(Track).filter(Track.id == tid).first()
+                    if not existing:
+                        stype = item.get("source_type") or ("youtube" if tid.startswith("yt_") else "deezer")
+                        sid = item.get("source_id") or tid.replace("yt_", "").replace("dz_", "")
+                        db.add(
+                            Track(
+                                id=tid,
+                                title=item.get("title") or "Unknown Track",
+                                artist=item.get("artist") or "Unknown Artist",
+                                album=item.get("album"),
+                                cover_url=item.get("cover_url"),
+                                duration_seconds=int(item.get("duration_seconds") or 0),
+                                source_type=stype,
+                                source_id=sid,
+                            )
+                        )
+                db.commit()
+            except Exception:
+                db.rollback()
+            finally:
+                db.close()
+
+            if upcoming_ids:
+                await audio_streamer.prefetch_tracks(upcoming_ids, SessionLocal)
+        except Exception as e:
+            logger.debug(f"Cast prefetch warning: {e}")
+
+    async def handle_track_finished(self, dev_id: str):
+        """
+        Server-autonomous track advancement for Google Cast speakers.
+        Advances the device queue immediately on the server even if the user's phone PWA is asleep.
+        """
+        dev = self.devices.get(dev_id)
+        if not dev:
+            return
+
+        now = time.time()
+        if (now - dev.last_advance_at) < 4.0:
+            return
+        dev.last_advance_at = now
+        dev.is_playing = False
+
+        # Auto-fill radio tracks if at or near the end of the queue
+        if dev.current_track and (not dev.queue or dev.queue_index + 1 >= len(dev.queue)):
+            existing_ids = {t.get("id") for t in dev.queue if t.get("id")}
+            if dev.current_track.get("id"):
+                existing_ids.add(dev.current_track["id"])
+            auto_tracks = await self._fetch_autoplay_tracks(dev.current_track, existing_ids)
+            if auto_tracks:
+                if not dev.queue:
+                    dev.queue = [dev.current_track] + auto_tracks
+                    dev.queue_index = 0
+                else:
+                    dev.queue.extend(auto_tracks)
+
+        if dev.queue and (dev.queue_index + 1) < len(dev.queue):
+            dev.queue_index += 1
+            next_track = dev.queue[dev.queue_index]
+            logger.info(
+                f"Auto-advancing Cast device {dev.name} ({dev_id}) to queue[{dev.queue_index}]: "
+                f"{next_track.get('title')} - {next_track.get('artist')}"
+            )
+            ok = await self.play_track(
+                device_id=dev_id,
+                track_id=next_track["id"],
+                title=next_track.get("title", "Unknown Track"),
+                artist=next_track.get("artist", "Unknown Artist"),
+                album=next_track.get("album"),
+                cover_url=next_track.get("cover_url"),
+                position_seconds=0,
+                duration_seconds=int(next_track.get("duration_seconds") or 0),
+                user_id=dev.user_id,
+            )
+            if ok and self.on_track_changed_callback:
+                try:
+                    await self.on_track_changed_callback(dev_id, next_track, dev.queue_index, dev.queue)
+                except Exception as e:
+                    logger.warning(f"Error in on_track_changed_callback: {e}")
+            return
+
+        # Fallback: notify connected clients if no queue could be resolved
+        if self.on_track_ended_callback:
+            try:
+                await self.on_track_ended_callback(dev_id)
+            except Exception as e:
+                logger.warning(f"Error calling on_track_ended_callback: {e}")
+
+    async def play_next(self, device_id: str) -> bool:
+        """Advances to the next track in the Cast device's queue."""
+        dev = self.devices.get(device_id)
+        if not dev:
+            return False
+        dev.last_advance_at = 0.0  # allow immediate manual skip
+        await self.handle_track_finished(device_id)
+        return True
+
+    async def play_prev(self, device_id: str) -> bool:
+        """Steps back to the previous track (or restarts current track) on the Cast device."""
+        dev = self.devices.get(device_id)
+        if not dev:
+            return False
+
+        if dev.position_seconds > 5.0 and dev.current_track:
+            return await self.seek(device_id, 0.0)
+
+        if dev.queue and dev.queue_index > 0:
+            dev.queue_index -= 1
+            prev_track = dev.queue[dev.queue_index]
+            ok = await self.play_track(
+                device_id=device_id,
+                track_id=prev_track["id"],
+                title=prev_track.get("title", "Unknown Track"),
+                artist=prev_track.get("artist", "Unknown Artist"),
+                album=prev_track.get("album"),
+                cover_url=prev_track.get("cover_url"),
+                position_seconds=0,
+                duration_seconds=int(prev_track.get("duration_seconds") or 0),
+                user_id=dev.user_id,
+            )
+            if ok and self.on_track_changed_callback:
+                try:
+                    await self.on_track_changed_callback(device_id, prev_track, dev.queue_index, dev.queue)
+                except Exception:
+                    pass
+            return ok
+        elif dev.current_track:
+            return await self.seek(device_id, 0.0)
+        return False
 
     async def scan_devices(self, force: bool = False) -> List[Dict[str, Any]]:
         """
@@ -175,7 +500,17 @@ class CastService:
 
                 for r in results:
                     if isinstance(r, CastDevice):
-                        self.devices[r.id] = r
+                        existing = self.devices.get(r.id)
+                        if existing:
+                            # Preserve active playback state, queue, and position across scans!
+                            existing.name = r.name
+                            existing.ip = r.ip
+                            existing.model_name = r.model_name
+                            existing.has_screen = r.has_screen
+                            existing.device_type = r.device_type
+                            existing.last_seen = time.time()
+                        else:
+                            self.devices[r.id] = r
 
             self.last_scan_time = time.time()
             return [d.to_dict() for d in self.devices.values()]
@@ -217,8 +552,7 @@ class CastService:
         host_tuple = (dev.ip, dev.port, uuid.uuid4(), dev.model_name, dev.name)
         cast = pychromecast.get_chromecast_from_host(host_tuple, tries=2, timeout=3.5)
         cast.wait(timeout=3.5)
-        
-        # Attach MediaStatusListener to detect when a song finishes
+
         listener = CastMediaListener(self, dev.id)
         cast.media_controller.register_status_listener(listener)
 
@@ -237,8 +571,11 @@ class CastService:
         album: Optional[str] = None,
         cover_url: Optional[str] = None,
         position_seconds: int = 0,
+        duration_seconds: int = 0,
+        queue: Optional[List[Dict[str, Any]]] = None,
+        user_id: Optional[str] = None,
     ) -> bool:
-        """Streams audio to Google Cast device using native CastV2 protocol."""
+        """Streams audio to Google Cast device using native CastV2 protocol and manages server-side queue."""
         try:
             self.loop = asyncio.get_running_loop()
         except Exception:
@@ -252,11 +589,91 @@ class CastService:
                 logger.error(f"Google Cast device not found: {device_id}")
                 return False
 
+        if user_id:
+            dev.user_id = user_id
+
+        # Update server-side queue if provided or sync queue_index to track_id
+        if queue and isinstance(queue, list) and len(queue) > 0:
+            dev.queue = queue
+            found_idx = next((i for i, t in enumerate(queue) if t.get("id") == track_id), 0)
+            dev.queue_index = found_idx
+        elif dev.queue:
+            found_idx = next((i for i, t in enumerate(dev.queue) if t.get("id") == track_id), -1)
+            if found_idx >= 0:
+                dev.queue_index = found_idx
+            else:
+                dev.queue.append({
+                    "id": track_id,
+                    "title": title,
+                    "artist": artist,
+                    "album": album,
+                    "cover_url": cover_url,
+                    "duration_seconds": duration_seconds,
+                })
+                dev.queue_index = len(dev.queue) - 1
+        else:
+            dev.queue = [{
+                "id": track_id,
+                "title": title,
+                "artist": artist,
+                "album": album,
+                "cover_url": cover_url,
+                "duration_seconds": duration_seconds,
+            }]
+            dev.queue_index = 0
+
+        # Ensure track metadata is in SQLite before Chromecast requests /api/v1/stream/{track_id}
+        resolved_duration = duration_seconds
+        try:
+            from ..database import SessionLocal
+            from ..models import Track
+            db = SessionLocal()
+            try:
+                db_track = db.query(Track).filter(Track.id == track_id).first()
+                if not db_track:
+                    stype = "youtube" if track_id.startswith("yt_") else "deezer"
+                    sid = track_id.replace("yt_", "").replace("dz_", "")
+                    db_track = Track(
+                        id=track_id,
+                        title=title or "Unknown Track",
+                        artist=artist or "Unknown Artist",
+                        album=album,
+                        cover_url=cover_url,
+                        duration_seconds=int(duration_seconds or 0),
+                        source_type=stype,
+                        source_id=sid,
+                    )
+                    db.add(db_track)
+                    db.commit()
+                elif db_track.duration_seconds and not resolved_duration:
+                    resolved_duration = int(db_track.duration_seconds)
+            finally:
+                db.close()
+        except Exception as e:
+            logger.debug(f"Cast DB track ensure warning: {e}")
+
+        # Build stream URL with metadata query parameters and user_id attribution
+        q_params = []
+        if title:
+            q_params.append(f"title={urllib.parse.quote(title)}")
+        if artist:
+            q_params.append(f"artist={urllib.parse.quote(artist)}")
+        if album:
+            q_params.append(f"album={urllib.parse.quote(album)}")
+        if dev.user_id:
+            q_params.append(f"user_id={urllib.parse.quote(dev.user_id)}")
+        qs = f"?{'&'.join(q_params)}" if q_params else ""
+        stream_url = f"http://{self.lan_host}:{self.lan_port}/api/v1/stream/{track_id}{qs}"
+
+        dev.is_loading = True
+        dev.manually_stopped = False
+        dev.started_at = time.time()
+        dev.base_position = float(position_seconds or 0)
+        dev.position_seconds = float(position_seconds or 0)
+        dev.duration_seconds = float(resolved_duration or 0)
+
         def _do_play():
             cast = self._sync_get_chromecast(dev)
-            stream_url = f"http://{self.lan_host}:{self.lan_port}/api/v1/stream/{track_id}"
-            
-            # Format high-res album cover URL
             full_cover = cover_url
             if full_cover and full_cover.startswith("/"):
                 full_cover = f"http://{self.lan_host}:{self.lan_port}{full_cover}"
@@ -281,26 +698,29 @@ class CastService:
                 stream_type="BUFFERED",
                 metadata=metadata,
             )
-            mc.block_until_active(timeout=4.0)
+            mc.block_until_active(timeout=5.0)
             return True
 
         try:
             ok = await asyncio.to_thread(_do_play)
             if ok:
                 dev.is_playing = True
+                dev.started_at = time.time()
                 dev.current_track = {
                     "id": track_id,
                     "title": title,
                     "artist": artist,
                     "album": album,
                     "cover_url": cover_url,
+                    "duration_seconds": resolved_duration,
                 }
-                dev.position_seconds = position_seconds
                 dev.last_seen = time.time()
+                self._ensure_monitor_running()
+                asyncio.create_task(self._prefetch_upcoming(dev))
                 return True
         except Exception as e:
             logger.error(f"Error streaming to Google Cast device {dev.name}: {e}")
-            # Reset client socket on failure
+            dev.is_loading = False
             self._cast_clients.pop(dev.id, None)
 
         return False
@@ -317,6 +737,8 @@ class CastService:
 
         try:
             await asyncio.to_thread(_do_pause)
+            if dev.is_playing and dev.started_at > 0:
+                dev.base_position = dev.position_seconds
             dev.is_playing = False
             return True
         except Exception as e:
@@ -336,6 +758,9 @@ class CastService:
         try:
             await asyncio.to_thread(_do_play)
             dev.is_playing = True
+            dev.manually_stopped = False
+            dev.started_at = time.time()
+            self._ensure_monitor_running()
             return True
         except Exception as e:
             logger.error(f"Cast resume error: {e}")
@@ -346,6 +771,9 @@ class CastService:
         if not dev:
             return False
 
+        dev.manually_stopped = True
+        dev.is_playing = False
+
         def _do_stop():
             cast = self._sync_get_chromecast(dev)
             cast.media_controller.stop()
@@ -353,7 +781,6 @@ class CastService:
 
         try:
             await asyncio.to_thread(_do_stop)
-            dev.is_playing = False
             dev.current_track = None
             return True
         except Exception as e:
@@ -372,7 +799,9 @@ class CastService:
 
         try:
             await asyncio.to_thread(_do_seek)
-            dev.position_seconds = position_seconds
+            dev.base_position = float(position_seconds)
+            dev.position_seconds = float(position_seconds)
+            dev.started_at = time.time()
             return True
         except Exception as e:
             logger.error(f"Cast seek error: {e}")
