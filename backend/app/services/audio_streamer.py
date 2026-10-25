@@ -1,4 +1,5 @@
 import os
+import uuid
 import shutil
 import asyncio
 import time
@@ -19,6 +20,16 @@ logger = logging.getLogger(__name__)
 
 # In-memory stream URL cache: {source_id: (url, format_ext, http_headers, expiry_timestamp)}
 _stream_url_cache: Dict[str, Tuple[str, str, Dict[str, str], float]] = {}
+
+# Per-track async locks to prevent duplicate concurrent yt-dlp / YTMusic resolutions
+_track_locks: Dict[str, asyncio.Lock] = {}
+
+def _get_track_lock(track_id: str) -> asyncio.Lock:
+    if track_id not in _track_locks:
+        if len(_track_locks) > 500:
+            _track_locks.clear()
+        _track_locks[track_id] = asyncio.Lock()
+    return _track_locks[track_id]
 
 # Shared persistent HTTP client pool for CDN audio streaming
 _cdn_client: Optional[httpx.AsyncClient] = None
@@ -208,8 +219,18 @@ class AudioStreamerService:
     async def resolve_audio_source(self, track: Track, db) -> Tuple[str, str, Dict[str, str]]:
         """
         Ensures track has a valid YouTube video ID and returns (stream_url, ext, headers).
+        Uses a per-track lock so concurrent prefetch + stream requests never spawn duplicate yt-dlp calls.
         CRITICAL: Never overwrite valid track.artist or track.title!
         """
+        lock = _get_track_lock(track.id or track.source_id or "default")
+        async with lock:
+            try:
+                db.refresh(track)
+            except Exception:
+                pass
+            return await self._resolve_audio_source_locked(track, db)
+
+    async def _resolve_audio_source_locked(self, track: Track, db) -> Tuple[str, str, Dict[str, str]]:
         # If track has completely missing title/artist, try to rescue metadata from Deezer or YouTube
         is_unknown = not track.title or track.title == "Unknown Track" or not track.artist or track.artist == "Unknown Artist"
         clean_dz_id = (track.source_id or track.id).replace("dz_", "").replace("yt_", "")
@@ -382,32 +403,62 @@ class AudioStreamerService:
 
     async def prefetch_tracks(self, track_ids: List[str], session_factory):
         """
-        Preemptively resolves YouTube videoId and stream URL in memory for upcoming tracks in queue.
-        Enables instant 0-delay playback when transitioning between songs.
+        Preemptively resolves YouTube videoId, warms up stream URL, and pre-caches upcoming tracks
+        to disk when storage_mode == 'stream_and_cache'.
+        Enables instant 0-delay local disk playback when transitioning between songs.
         """
         db = session_factory()
         try:
-            # Prefetch only immediate next track to prevent triggering upstream rate limits
-            for tid in track_ids[:1]:
+            storage_mode = self.get_current_storage_mode(db)
+            # Prefetch immediate next 2 tracks in queue
+            for tid in track_ids[:2]:
                 track = db.query(Track).filter(Track.id == tid).first()
-                if not track or track.is_cached or track.is_uploaded:
+                if not track:
                     continue
-                # If already in memory cache, skip
-                cache_key = track.source_id if (track.source_type == "youtube" and track.source_id) else None
-                if cache_key and cache_key in _stream_url_cache:
+                if (track.is_cached or track.is_uploaded) and track.local_path and os.path.exists(track.local_path):
                     continue
                 try:
                     logger.info(f"Pre-fetching audio stream for queue track: {track.artist} - {track.title}")
-                    stream_url, ext, _ = await self.resolve_audio_source(track, db)
-                    if stream_url:
-                        # Warm up TCP/TLS and CDN connection pool in background
-                        client = get_cdn_client()
+                    stream_url, ext, extra_headers = await self.resolve_audio_source(track, db)
+                    if not stream_url:
+                        continue
+
+                    client = get_cdn_client()
+                    if storage_mode == "stream_and_cache" and not track.is_cached:
+                        # Download and cache the full track to disk in background before current song ends!
+                        req_headers = {"Range": "bytes=0-"}
+                        if extra_headers:
+                            for k, v in extra_headers.items():
+                                if k.lower() not in ["range", "host", "connection"]:
+                                    req_headers[k] = v
+                        temp_path = settings.TEMP_DIR / f"{track.id}_prefetch_{uuid.uuid4().hex[:8]}.tmp"
+                        dl_ok = False
+                        req = client.build_request("GET", stream_url, headers=req_headers)
+                        resp = await client.send(req, stream=True)
+                        try:
+                            if resp.status_code in [200, 206]:
+                                with open(temp_path, "wb") as f:
+                                    async for chunk in resp.aiter_bytes(chunk_size=128 * 1024):
+                                        f.write(chunk)
+                                dl_ok = True
+                        finally:
+                            await resp.aclose()
+
+                        if dl_ok:
+                            await self._finalize_cached_track(track.id, temp_path)
+                        elif temp_path.exists():
+                            try:
+                                temp_path.unlink()
+                            except Exception:
+                                pass
+                    else:
+                        # Warm up TCP/TLS and CDN connection pool in background and close response cleanly
                         warm_req = client.build_request("GET", stream_url, headers={"Range": "bytes=0-1024"})
                         warm_resp = await client.send(warm_req)
+                        await warm_resp.aclose()
                         logger.debug(f"Warmed up CDN connection for {track.title}: status={warm_resp.status_code}")
                 except Exception as e:
                     logger.debug(f"Pre-fetch skipped for {tid}: {e}")
-                # Brief sleep between prefetch requests to avoid thread contention
                 await asyncio.sleep(0.08)
         except Exception as e:
             logger.debug(f"Prefetch queue error: {e}")
@@ -522,7 +573,7 @@ class AudioStreamerService:
             temp_file = None
             temp_path = None
             if should_cache:
-                temp_path = settings.TEMP_DIR / f"{track.id}.tmp"
+                temp_path = settings.TEMP_DIR / f"{track.id}_{uuid.uuid4().hex[:8]}.tmp"
                 try:
                     temp_file = open(temp_path, "wb")
                 except Exception as e:
@@ -556,18 +607,28 @@ class AudioStreamerService:
 
     async def _finalize_cached_track(self, track_id: str, temp_path: Path):
         """
-        Background task to tag audio file with ID3/MP4 metadata and move to music library.
+        Background task to atomically move downloaded audio file to music library.
+        Preserves exact byte length and sample offsets so mid-stream HTTP Range requests never mismatch!
         """
         if not temp_path.exists() or temp_path.stat().st_size < 100000:
             if temp_path.exists():
-                temp_path.unlink()
+                try:
+                    temp_path.unlink()
+                except Exception:
+                    pass
             return
 
         db = SessionLocal()
         try:
             track = db.query(Track).filter(Track.id == track_id).first()
             if not track:
-                temp_path.unlink()
+                if temp_path.exists():
+                    temp_path.unlink()
+                return
+
+            if track.is_cached and track.local_path and os.path.exists(track.local_path):
+                if temp_path.exists():
+                    temp_path.unlink()
                 return
 
             clean_artist = "".join(c for c in track.artist if c.isalnum() or c in " .-_").strip() or "Unknown"
@@ -577,37 +638,20 @@ class AudioStreamerService:
             target_dir.mkdir(parents=True, exist_ok=True)
             target_file = target_dir / f"{clean_title}.m4a"
 
-            if target_file.exists():
-                target_file.unlink()
             shutil.move(str(temp_path), str(target_file))
-
-            try:
-                from mutagen.mp4 import MP4, MP4Cover
-                audio = MP4(str(target_file))
-                audio["\xa9nam"] = track.title
-                audio["\xa9ART"] = track.artist
-                if track.album:
-                    audio["\xa9alb"] = track.album
-                
-                if track.cover_url:
-                    client = get_cdn_client()
-                    resp = await client.get(track.cover_url)
-                    if resp.status_code == 200:
-                        image_format = MP4Cover.FORMAT_JPEG if "jpeg" in resp.headers.get("content-type", "") or "jpg" in track.cover_url else MP4Cover.FORMAT_PNG
-                        audio["covr"] = [MP4Cover(resp.content, imageformat=image_format)]
-                audio.save()
-            except Exception as tag_err:
-                logger.warning(f"Could not embed ID3 metadata into {target_file}: {tag_err}")
 
             track.is_cached = True
             track.local_path = str(target_file)
             track.file_size_bytes = target_file.stat().st_size
             db.commit()
-            logger.info(f"Successfully cached and tagged track: {track.artist} - {track.title}")
+            logger.info(f"Successfully cached track: {track.artist} - {track.title} ({track.file_size_bytes} bytes)")
         except Exception as e:
             logger.error(f"Error finalizing cached track {track_id}: {e}")
             if temp_path.exists():
-                temp_path.unlink()
+                try:
+                    temp_path.unlink()
+                except Exception:
+                    pass
         finally:
             db.close()
 

@@ -255,13 +255,13 @@ export const PlayerProvider: React.FC<{ children: React.ReactNode }> = ({ childr
 
   const isAutoplayFetchingRef = useRef<boolean>(false);
 
-  // Crossfade & Gapless Dual Deck State
+  // Crossfade & Gapless Dual Deck State (defaults to 0 = single-deck gapless mode for 100% mobile & background reliability)
   const [crossfadeDuration, setCrossfadeDurationState] = useState<number>(() => {
     try {
-      const saved = localStorage.getItem('audiohub_crossfade');
-      return saved !== null ? parseInt(saved, 10) : 4;
+      const saved = localStorage.getItem('audiohub_crossfade_v2');
+      return saved !== null ? parseInt(saved, 10) : 0;
     } catch {
-      return 4;
+      return 0;
     }
   });
   const crossfadeDurationRef = useRef<number>(crossfadeDuration);
@@ -271,6 +271,7 @@ export const PlayerProvider: React.FC<{ children: React.ReactNode }> = ({ childr
     setCrossfadeDurationState(clamped);
     crossfadeDurationRef.current = clamped;
     try {
+      localStorage.setItem('audiohub_crossfade_v2', String(clamped));
       localStorage.setItem('audiohub_crossfade', String(clamped));
     } catch {}
   };
@@ -279,6 +280,7 @@ export const PlayerProvider: React.FC<{ children: React.ReactNode }> = ({ childr
   const deckBRef = useRef<HTMLAudioElement | null>(null);
   const activeDeckRef = useRef<'A' | 'B'>('A');
   const isCrossfadingRef = useRef<boolean>(false);
+  const isTransitioningRef = useRef<boolean>(false);
   const crossfadeTimerRef = useRef<any>(null);
   const retryCountRef = useRef<number>(0);
   const prebufferedTrackIdRef = useRef<string | null>(null);
@@ -812,10 +814,35 @@ export const PlayerProvider: React.FC<{ children: React.ReactNode }> = ({ childr
       // Route audio output through compressor to prevent clipping
       treble.connect(compressor);
       compressor.connect(ctx.destination);
+
+      ctx.onstatechange = () => {
+        if (
+          isPlayingRef.current &&
+          (ctx.state === 'suspended' || (ctx.state as string) === 'interrupted')
+        ) {
+          ctx.resume().catch(() => {});
+        }
+      };
     } catch (e) {
       console.warn('Web Audio initialization skipped:', e);
     }
   };
+
+  const resumeAudioContextIfNeeded = () => {
+    if (audioCtxRef.current && audioCtxRef.current.state !== 'running') {
+      audioCtxRef.current.resume().catch(() => {});
+    }
+  };
+
+  // Lazily initialize Web Audio graph only when Equalizer or Visualizer is actually opened
+  useEffect(() => {
+    if (isEQEnabled || showVisualizer) {
+      initWebAudio();
+      if (isPlayingRef.current) {
+        resumeAudioContextIfNeeded();
+      }
+    }
+  }, [isEQEnabled, showVisualizer]);
 
   // Sync EQ Filter gains
   useEffect(() => {
@@ -1065,6 +1092,16 @@ export const PlayerProvider: React.FC<{ children: React.ReactNode }> = ({ childr
     return buildStreamUrl(track, extraParams);
   };
 
+  // Helper to check if dual-deck crossfade is safe in the current environment
+  const canUseDualDeckCrossfade = (): boolean => {
+    if (crossfadeDurationRef.current <= 0) return false;
+    if (typeof document !== 'undefined' && document.visibilityState === 'hidden') return false;
+    if (typeof navigator !== 'undefined' && /iPhone|iPad|iPod|Android/i.test(navigator.userAgent)) {
+      return false;
+    }
+    return true;
+  };
+
   // Natural Crossfade transition when approaching the end of current track
   const triggerNaturalCrossfade = () => {
     const q = queueRef.current;
@@ -1072,6 +1109,10 @@ export const PlayerProvider: React.FC<{ children: React.ReactNode }> = ({ childr
     if (curIdx + 1 >= q.length) return;
 
     const nextTrack = q[curIdx + 1];
+    if (!canUseDualDeckCrossfade()) {
+      return;
+    }
+
     const currentDeck = getActiveDeck();
     const standbyDeck = getStandbyDeck();
     if (!currentDeck || !standbyDeck) return;
@@ -1080,16 +1121,27 @@ export const PlayerProvider: React.FC<{ children: React.ReactNode }> = ({ childr
     const cf = crossfadeDurationRef.current;
     const userVol = isMuted ? 0 : volumeRef.current;
 
+    resumeAudioContextIfNeeded();
     const nextSrc = getStreamUrl(nextTrack);
 
-    if (standbyDeck.src !== nextSrc) {
+    if (standbyDeck.dataset.trackId !== nextTrack.id || !standbyDeck.src) {
+      standbyDeck.dataset.trackId = nextTrack.id;
       standbyDeck.src = nextSrc;
       standbyDeck.load();
     }
 
     standbyDeck.volume = 0;
     standbyDeck.currentTime = 0;
-    standbyDeck.play().catch(console.warn);
+    standbyDeck.play().catch((err) => {
+      console.warn('Crossfade standby play blocked, falling back to single deck:', err);
+      if (crossfadeTimerRef.current) {
+        clearInterval(crossfadeTimerRef.current);
+        crossfadeTimerRef.current = null;
+      }
+      isCrossfadingRef.current = false;
+      currentDeck.volume = userVol;
+      advanceDirectToTrack(nextTrack, curIdx + 1);
+    });
 
     const intervalMs = 50;
     const totalSteps = Math.max(1, Math.floor((cf * 1000) / intervalMs));
@@ -1108,9 +1160,20 @@ export const PlayerProvider: React.FC<{ children: React.ReactNode }> = ({ childr
       if (progress >= 1.0) {
         if (crossfadeTimerRef.current) clearInterval(crossfadeTimerRef.current);
         crossfadeTimerRef.current = null;
+
+        // Verify standbyDeck actually started playing; if it stalled/paused, fall back to currentDeck!
+        if (standbyDeck.paused && standbyDeck.readyState < 2) {
+          isCrossfadingRef.current = false;
+          standbyDeck.pause();
+          standbyDeck.src = '';
+          advanceDirectToTrack(nextTrack, curIdx + 1);
+          return;
+        }
+
         currentDeck.pause();
         currentDeck.currentTime = 0;
         currentDeck.src = '';
+        currentDeck.dataset.trackId = '';
         currentDeck.volume = userVol;
         standbyDeck.volume = userVol;
 
@@ -1118,13 +1181,17 @@ export const PlayerProvider: React.FC<{ children: React.ReactNode }> = ({ childr
         audioRef.current = standbyDeck;
         isCrossfadingRef.current = false;
 
+        if (standbyDeck.paused) {
+          standbyDeck.play().catch(console.warn);
+        }
+
         const targetIdx = curIdx + 1;
         setQueueIndex(targetIdx);
         queueIndexRef.current = targetIdx;
         setCurrentTrack({ ...nextTrack, is_liked: checkTrackLiked(nextTrack) });
         currentTrackRef.current = nextTrack;
-        setCurrentTime(0);
-        setDuration(nextTrack.duration_seconds || 0);
+        setCurrentTime(standbyDeck.currentTime || 0);
+        setDuration(standbyDeck.duration || nextTrack.duration_seconds || 0);
 
         savePlaybackSession(true);
       }
@@ -1161,7 +1228,29 @@ export const PlayerProvider: React.FC<{ children: React.ReactNode }> = ({ childr
     } catch {}
   };
 
-  // Direct advance with instant pre-buffered swap (gapless mode)
+  // Helper to reliably start playback on an HTMLAudioElement and recover from transient AbortError
+  const safePlayDeck = (deck: HTMLAudioElement, track: Track) => {
+    resumeAudioContextIfNeeded();
+    const playPromise = deck.play();
+    if (playPromise !== undefined) {
+      playPromise.catch((err) => {
+        if (err?.name === 'AbortError') {
+          // Browser aborted play() because a new load() is in progress; canplay listener will start it
+          return;
+        }
+        if (err?.name === 'NotAllowedError') {
+          console.warn('Playback blocked by browser autoplay policy:', err);
+          setIsPlaying(false);
+          isPlayingRef.current = false;
+          setIsBuffering(false);
+          return;
+        }
+        console.warn(`Playback start warning for "${track.title}":`, err);
+      });
+    }
+  };
+
+  // Direct advance on the primary active deck (keeps the gesture-unlocked HTMLAudioElement alive across all tracks)
   const advanceDirectToTrack = (nextTrack: Track, targetIdx: number) => {
     if (playInterceptorRef.current) {
       setQueueIndex(targetIdx);
@@ -1174,6 +1263,8 @@ export const PlayerProvider: React.FC<{ children: React.ReactNode }> = ({ childr
       sendPlaybackTelemetry(currentTrackRef.current);
     }
     trackStartTimeRef.current = Date.now();
+    retryCountRef.current = 0;
+    pendingSeekTimeRef.current = 0;
 
     if (crossfadeTimerRef.current) {
       clearInterval(crossfadeTimerRef.current);
@@ -1185,45 +1276,74 @@ export const PlayerProvider: React.FC<{ children: React.ReactNode }> = ({ childr
     const standbyDeck = getStandbyDeck();
     const userVol = isMuted ? 0 : volumeRef.current;
 
-    if (
-      standbyDeck &&
-      prebufferedTrackIdRef.current === nextTrack.id &&
-      standbyDeck.readyState >= 2
-    ) {
-      // Instant swap - 0ms delay!
-      currentDeck?.pause();
-      if (currentDeck) currentDeck.src = '';
-      standbyDeck.volume = userVol;
-      standbyDeck.currentTime = 0;
-      standbyDeck.play().catch(console.warn);
-
-      activeDeckRef.current = activeDeckRef.current === 'A' ? 'B' : 'A';
-      audioRef.current = standbyDeck;
-      prebufferedTrackIdRef.current = null;
-    } else if (currentDeck) {
-      currentDeck.src = getStreamUrl(nextTrack);
-      currentDeck.volume = userVol;
-      currentDeck.currentTime = 0;
-      currentDeck.play().catch(console.warn);
+    if (standbyDeck) {
+      standbyDeck.pause();
+      standbyDeck.src = '';
+      standbyDeck.dataset.trackId = '';
     }
+    prebufferedTrackIdRef.current = null;
 
     setQueueIndex(targetIdx);
     queueIndexRef.current = targetIdx;
     setCurrentTrack({ ...nextTrack, is_liked: checkTrackLiked(nextTrack) });
     currentTrackRef.current = nextTrack;
     setCurrentTime(0);
+    currentTimeRef.current = 0;
     setDuration(nextTrack.duration_seconds || 0);
-    setIsBuffering(false);
+    durationRef.current = nextTrack.duration_seconds || 0;
+    setIsBuffering(true);
     setAudioError(null);
+    setIsPlaying(true);
+    isPlayingRef.current = true;
+    isTransitioningRef.current = true;
+    setTimeout(() => {
+      isTransitioningRef.current = false;
+    }, 1500);
+
+    if (currentDeck) {
+      currentDeck.dataset.trackId = nextTrack.id;
+      currentDeck.src = getStreamUrl(nextTrack);
+      currentDeck.volume = userVol;
+      currentDeck.currentTime = 0;
+      currentDeck.load();
+      safePlayDeck(currentDeck, nextTrack);
+    }
+
+    // Ensure metadata on backend & schedule scrobble
+    fetch('/api/v1/tracks/ensure', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        id: nextTrack.id,
+        title: nextTrack.title,
+        artist: nextTrack.artist,
+        album: nextTrack.album,
+        duration_seconds: nextTrack.duration_seconds,
+        cover_url: nextTrack.cover_url,
+        source_type: nextTrack.source_type,
+        source_id: nextTrack.source_id,
+      }),
+    }).catch(() => {});
+
+    if (scrobbleTimerRef.current) clearTimeout(scrobbleTimerRef.current);
+    scrobbleTimerRef.current = window.setTimeout(() => {
+      fetch(`/api/v1/tracks/${nextTrack.id}/scrobble`, { method: 'POST' }).catch(() => {});
+    }, 30000);
+
     savePlaybackSession(true);
   };
 
-  // Fast manual crossfade when user clicks Next
+  // Fast manual crossfade when user clicks Next (only when dual-deck crossfade is explicitly enabled & foregrounded)
   const triggerManualFadeToNext = (nextTrack: Track, targetIdx: number) => {
     if (playInterceptorRef.current) {
       setQueueIndex(targetIdx);
       queueIndexRef.current = targetIdx;
       playTrack(nextTrack, queueRef.current, playbackContextRef.current || undefined);
+      return;
+    }
+
+    if (!canUseDualDeckCrossfade()) {
+      advanceDirectToTrack(nextTrack, targetIdx);
       return;
     }
 
@@ -1238,6 +1358,8 @@ export const PlayerProvider: React.FC<{ children: React.ReactNode }> = ({ childr
     const userVol = isMuted ? 0 : volumeRef.current;
     const fadeDuration = 0.8;
 
+    resumeAudioContextIfNeeded();
+
     // Immediately update displayed track and queue index so album art, title, and queue list sync with zero lag
     setQueueIndex(targetIdx);
     queueIndexRef.current = targetIdx;
@@ -1245,17 +1367,27 @@ export const PlayerProvider: React.FC<{ children: React.ReactNode }> = ({ childr
     currentTrackRef.current = nextTrack;
     setCurrentTime(0);
     setDuration(nextTrack.duration_seconds || 0);
+    setIsPlaying(true);
+    isPlayingRef.current = true;
 
     const nextSrc = getStreamUrl(nextTrack);
 
-    if (standbyDeck.src !== nextSrc) {
+    if (standbyDeck.dataset.trackId !== nextTrack.id || !standbyDeck.src) {
+      standbyDeck.dataset.trackId = nextTrack.id;
       standbyDeck.src = nextSrc;
       standbyDeck.load();
     }
 
     standbyDeck.volume = 0;
     standbyDeck.currentTime = 0;
-    standbyDeck.play().catch(console.warn);
+    standbyDeck.play().catch(() => {
+      if (crossfadeTimerRef.current) {
+        clearInterval(crossfadeTimerRef.current);
+        crossfadeTimerRef.current = null;
+      }
+      isCrossfadingRef.current = false;
+      advanceDirectToTrack(nextTrack, targetIdx);
+    });
 
     const intervalMs = 40;
     const totalSteps = Math.max(1, Math.floor((fadeDuration * 1000) / intervalMs));
@@ -1271,8 +1403,18 @@ export const PlayerProvider: React.FC<{ children: React.ReactNode }> = ({ childr
       if (progress >= 1.0) {
         if (crossfadeTimerRef.current) clearInterval(crossfadeTimerRef.current);
         crossfadeTimerRef.current = null;
+
+        if (standbyDeck.paused && standbyDeck.readyState < 2) {
+          isCrossfadingRef.current = false;
+          standbyDeck.pause();
+          standbyDeck.src = '';
+          advanceDirectToTrack(nextTrack, targetIdx);
+          return;
+        }
+
         currentDeck.pause();
         currentDeck.src = '';
+        currentDeck.dataset.trackId = '';
         currentDeck.volume = userVol;
         standbyDeck.volume = userVol;
 
@@ -1280,12 +1422,16 @@ export const PlayerProvider: React.FC<{ children: React.ReactNode }> = ({ childr
         audioRef.current = standbyDeck;
         isCrossfadingRef.current = false;
 
+        if (standbyDeck.paused) {
+          standbyDeck.play().catch(console.warn);
+        }
+
         setQueueIndex(targetIdx);
         queueIndexRef.current = targetIdx;
         setCurrentTrack({ ...nextTrack, is_liked: checkTrackLiked(nextTrack) });
         currentTrackRef.current = nextTrack;
-        setCurrentTime(0);
-        setDuration(nextTrack.duration_seconds || 0);
+        setCurrentTime(standbyDeck.currentTime || 0);
+        setDuration(standbyDeck.duration || nextTrack.duration_seconds || 0);
 
         savePlaybackSession(true);
       }
@@ -1363,13 +1509,20 @@ export const PlayerProvider: React.FC<{ children: React.ReactNode }> = ({ childr
         if (activeDeckRef.current === deckId) setIsBuffering(true);
       });
       deck.addEventListener('canplay', () => {
-        if (activeDeckRef.current === deckId) setIsBuffering(false);
+        if (activeDeckRef.current === deckId) {
+          setIsBuffering(false);
+          if (isPlayingRef.current && deck.paused && !deck.ended) {
+            safePlayDeck(deck, currentTrackRef.current || ({ title: 'Track' } as Track));
+          }
+        }
       });
       deck.addEventListener('playing', () => {
         if (activeDeckRef.current === deckId) {
+          isTransitioningRef.current = false;
           setIsBuffering(false);
           setAudioError(null);
           retryCountRef.current = 0;
+          resumeAudioContextIfNeeded();
           window.dispatchEvent(new CustomEvent('audiohub:playback-healthy'));
         }
       });
@@ -1387,6 +1540,7 @@ export const PlayerProvider: React.FC<{ children: React.ReactNode }> = ({ childr
 
       deck.addEventListener('error', (e) => {
         if (activeDeckRef.current === deckId) {
+          isTransitioningRef.current = false;
           setIsBuffering(false);
           const mediaError = deck.error;
           // Ignore MEDIA_ERR_ABORTED (code 1) - browser stopped loading previous track or user skipped
@@ -1472,7 +1626,7 @@ export const PlayerProvider: React.FC<{ children: React.ReactNode }> = ({ childr
           );
           setTimeout(() => {
             handleTrackEndedRef.current();
-          }, 2000);
+          }, 1500);
         }
       });
 
@@ -1480,6 +1634,7 @@ export const PlayerProvider: React.FC<{ children: React.ReactNode }> = ({ childr
         if (activeDeckRef.current === deckId) {
           setIsPlaying(true);
           isPlayingRef.current = true;
+          resumeAudioContextIfNeeded();
           if (pendingSeekTimeRef.current > 0) {
             deck.currentTime = pendingSeekTimeRef.current;
             pendingSeekTimeRef.current = 0;
@@ -1488,7 +1643,13 @@ export const PlayerProvider: React.FC<{ children: React.ReactNode }> = ({ childr
       });
 
       deck.addEventListener('pause', () => {
-        if (activeDeckRef.current === deckId && !isCrossfadingRef.current) {
+        // Ignore automatic browser pause events fired right before 'ended' or during track src transitions
+        if (
+          activeDeckRef.current === deckId &&
+          !isCrossfadingRef.current &&
+          !isTransitioningRef.current &&
+          !deck.ended
+        ) {
           setIsPlaying(false);
           isPlayingRef.current = false;
           savePlaybackSession(true);
@@ -1603,12 +1764,12 @@ export const PlayerProvider: React.FC<{ children: React.ReactNode }> = ({ childr
     syncServerPlaybackState();
   }, []);
 
-  // Preemptive background prefetching & browser pre-buffering for upcoming queue tracks
+  // Preemptive background server prefetching for upcoming queue tracks
   useEffect(() => {
     if (queue.length === 0 || queueIndex < 0) return;
     const upcoming = queue.slice(queueIndex + 1, queueIndex + 5).map((t) => t.id);
     if (upcoming.length > 0) {
-      // 1. Tell backend to resolve YouTube video IDs & warm up CDN connection pool
+      // Tell backend to resolve YouTube video IDs & pre-cache upcoming tracks to local disk
       const headers: Record<string, string> = { 'Content-Type': 'application/json' };
       const uid = localStorage.getItem('azify_user_id') || localStorage.getItem('audiohub_user_id');
       if (uid) {
@@ -1620,30 +1781,40 @@ export const PlayerProvider: React.FC<{ children: React.ReactNode }> = ({ childr
         headers,
         body: JSON.stringify({ track_ids: upcoming }),
       }).catch(() => {});
-
-      // 2. Pre-buffer immediate next track directly into the standby deck for 0ms transition!
-      const nextTrack = queue[queueIndex + 1];
-      if (nextTrack) {
-        const standby = getStandbyDeck();
-        if (standby && !isCrossfadingRef.current) {
-          const targetSrc = getStreamUrl(nextTrack);
-          if (standby.src !== targetSrc) {
-            standby.src = targetSrc;
-            const isMobileDevice =
-              /iPhone|iPad|iPod|Android/i.test(navigator.userAgent) || window.innerWidth < 768;
-            if (isMobileDevice) {
-              standby.preload = 'none';
-            } else {
-              standby.preload = 'auto';
-              standby.volume = 0;
-              standby.load();
-            }
-            prebufferedTrackIdRef.current = nextTrack.id;
-          }
-        }
-      }
     }
   }, [queue, queueIndex]);
+
+  // Playback Stall & Desync Watchdog: ensures UI never gets stuck showing "Playing" while audio is paused/stalled at 0:00
+  useEffect(() => {
+    if (!isPlaying || isCastConnected) return;
+
+    const watchdog = setInterval(() => {
+      const deck = getActiveDeck();
+      const track = currentTrackRef.current;
+      if (!deck || !track || isCrossfadingRef.current) return;
+
+      resumeAudioContextIfNeeded();
+
+      // 1. If track actually reached ended state without firing 'ended', advance immediately
+      if (deck.ended) {
+        handleTrackEndedRef.current();
+        return;
+      }
+
+      // 2. If UI thinks we are playing, but the active <audio> deck is paused
+      if (deck.paused) {
+        if (deck.readyState >= 2) {
+          isTransitioningRef.current = false;
+          safePlayDeck(deck, track);
+        } else if (Date.now() - trackStartTimeRef.current > 8000 && retryCountRef.current < 2) {
+          isTransitioningRef.current = false;
+          retryCurrentTrack();
+        }
+      }
+    }, 2500);
+
+    return () => clearInterval(watchdog);
+  }, [isPlaying, isCastConnected, getActiveDeck]);
 
   const refreshStorageStats = async () => {
     try {
@@ -1830,13 +2001,20 @@ export const PlayerProvider: React.FC<{ children: React.ReactNode }> = ({ childr
 
     const currentDeck = getActiveDeck();
     if (!currentDeck) return;
-    initWebAudio();
-    if (audioCtxRef.current && audioCtxRef.current.state === 'suspended') {
-      audioCtxRef.current.resume();
+    if (isEQEnabled || showVisualizer) {
+      initWebAudio();
     }
+    resumeAudioContextIfNeeded();
+
+    isTransitioningRef.current = true;
+    setTimeout(() => {
+      isTransitioningRef.current = false;
+    }, 1500);
 
     setIsBuffering(true);
     setAudioError(null);
+    setIsPlaying(true);
+    isPlayingRef.current = true;
 
     // Route to Cast or Local
     if (isCastConnected) {
@@ -1844,19 +2022,19 @@ export const PlayerProvider: React.FC<{ children: React.ReactNode }> = ({ childr
       castTrack(track, 0);
     } else {
       const standbyDeck = getStandbyDeck();
-      // If standby deck already has this track buffered, instant 0ms swap!
-      if (standbyDeck && prebufferedTrackIdRef.current === track.id) {
-        advanceDirectToTrack(track, targetIdx);
-        return;
+      if (standbyDeck) {
+        standbyDeck.pause();
+        standbyDeck.src = '';
+        standbyDeck.dataset.trackId = '';
       }
 
-      // Synchronous audio assignment & playback (immune to autoplay policy drops on mobile)
+      // Synchronous audio assignment & playback on primary deck (immune to autoplay policy drops on mobile)
+      currentDeck.dataset.trackId = track.id;
       currentDeck.src = getStreamUrl(track);
       currentDeck.volume = isMuted ? 0 : volumeRef.current;
       currentDeck.currentTime = 0;
-      currentDeck.play().catch((err) => {
-        console.warn('Playback error:', err);
-      });
+      currentDeck.load();
+      safePlayDeck(currentDeck, track);
 
       // Background offline blob check without blocking synchronous .play()
       getDownloadedBlob(track.id)
@@ -1907,6 +2085,9 @@ export const PlayerProvider: React.FC<{ children: React.ReactNode }> = ({ childr
     if (isCastConnected) {
       castPlayOrPause();
     } else {
+      isTransitioningRef.current = false;
+      setIsPlaying(false);
+      isPlayingRef.current = false;
       const activeDeck = getActiveDeck();
       if (activeDeck) activeDeck.pause();
     }
@@ -1918,14 +2099,18 @@ export const PlayerProvider: React.FC<{ children: React.ReactNode }> = ({ childr
     } else {
       const activeDeck = getActiveDeck();
       if (!activeDeck || !currentTrackRef.current) return;
-      initWebAudio();
-      if (audioCtxRef.current && audioCtxRef.current.state === 'suspended') {
-        audioCtxRef.current.resume();
+      if (isEQEnabled || showVisualizer) {
+        initWebAudio();
       }
+      resumeAudioContextIfNeeded();
       if (!activeDeck.src || activeDeck.src === '' || activeDeck.src.endsWith('/')) {
+        activeDeck.dataset.trackId = currentTrackRef.current.id;
         activeDeck.src = getStreamUrl(currentTrackRef.current);
+        activeDeck.load();
       }
-      activeDeck.play().catch(console.warn);
+      setIsPlaying(true);
+      isPlayingRef.current = true;
+      safePlayDeck(activeDeck, currentTrackRef.current);
     }
   };
 
