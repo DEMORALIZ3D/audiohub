@@ -1,7 +1,6 @@
 import {
   Cast,
   Check,
-  ExternalLink,
   Headphones,
   Laptop,
   Layers,
@@ -13,7 +12,6 @@ import {
   Speaker,
   Tv,
   Users,
-  Volume2,
   X,
 } from 'lucide-react';
 import React from 'react';
@@ -29,7 +27,6 @@ export const DevicePickerModal: React.FC<DevicePickerModalProps> = ({ isOpen, on
   const {
     currentTrack,
     activeRoom,
-    createRoom,
     joinRoom,
     leaveRoom,
     audioOutputDevices,
@@ -38,10 +35,8 @@ export const DevicePickerModal: React.FC<DevicePickerModalProps> = ({ isOpen, on
     canSelectAudioOutput,
     setAudioOutputDevice,
     requestAudioOutputDevice,
-    isCastAvailable,
     isCastConnected,
     castDeviceName,
-    requestCastSession,
     endCastSession,
   } = usePlayer();
 
@@ -87,16 +82,22 @@ export const DevicePickerModal: React.FC<DevicePickerModalProps> = ({ isOpen, on
   };
 
   const handlePlayOnDevice = async (device: any) => {
+    setConnectingDeviceId(device.id);
+
     if (!currentTrack) {
+      selectRemoteDevice(device.id);
       window.dispatchEvent(
         new CustomEvent('audiohub:toast', {
-          detail: { message: 'Pick a track to stream to this device.' },
+          detail: { message: `Connected to ${device.name}. Pick any song to play!` },
         }),
       );
+      setTimeout(() => {
+        setConnectingDeviceId(null);
+        onClose();
+      }, 450);
       return;
     }
 
-    setConnectingDeviceId(device.id);
     window.dispatchEvent(
       new CustomEvent('audiohub:toast', {
         detail: { message: `Connecting to ${device.name}...` },
@@ -201,6 +202,8 @@ export const DevicePickerModal: React.FC<DevicePickerModalProps> = ({ isOpen, on
         return <Smartphone className="w-5 h-5" />;
       case 'tv':
         return <Tv className="w-5 h-5" />;
+      case 'speaker':
+        return <Speaker className="w-5 h-5" />;
       default:
         return <Laptop className="w-5 h-5" />;
     }
@@ -220,7 +223,7 @@ export const DevicePickerModal: React.FC<DevicePickerModalProps> = ({ isOpen, on
             <div>
               <h3 className="text-white font-bold text-base leading-tight">Connect to a Device</h3>
               <p className="text-xs text-spotify-gray">
-                Real-time multi-device remote control & audio handoff
+                Real-time multi-device remote control &amp; audio handoff
               </p>
             </div>
           </div>
@@ -250,7 +253,7 @@ export const DevicePickerModal: React.FC<DevicePickerModalProps> = ({ isOpen, on
                       </p>
                     </div>
                     <p className="text-xs text-spotify-green font-medium truncate mt-0.5">
-                      {activeRemoteDevice.is_playing ? 'Playing' : 'Paused'} •{' '}
+                      {activeRemoteDevice.is_playing ? 'Playing' : 'Ready'} •{' '}
                       {activeRemoteDevice.current_track?.title || 'AudioHub Audio'}
                     </p>
                   </div>
@@ -304,6 +307,205 @@ export const DevicePickerModal: React.FC<DevicePickerModalProps> = ({ isOpen, on
             </div>
           )}
 
+          {/* Smart TVs, Speakers & Connect Devices Section (Top Priority) */}
+          <div>
+            <div className="flex items-center justify-between mb-2.5">
+              <span className="text-xs font-semibold text-spotify-gray uppercase tracking-wider">
+                Smart TVs, Speakers &amp; Devices
+              </span>
+              <button
+                type="button"
+                onClick={handleScanNetwork}
+                disabled={isScanning}
+                className="text-[11px] text-spotify-green hover:underline flex items-center gap-1 font-medium transition-opacity disabled:opacity-50"
+                title="Scan home Wi-Fi for Smart TVs, Google Cast, and DLNA speakers"
+              >
+                <RefreshCw className={`w-3 h-3 ${isScanning ? 'animate-spin' : ''}`} />
+                <span>{isScanning ? 'Scanning...' : 'Scan Wi-Fi'}</span>
+              </button>
+            </div>
+
+            {remoteDevices.length > 0 ? (
+              <div className="space-y-2">
+                {remoteDevices.map((device) => {
+                  const isCurrentActiveRemote = activeRemoteDevice?.id === device.id;
+                  const isDlna = !!(device as any).is_dlna;
+                  const isCast = !!(device as any).is_cast;
+                  const hasScreen = !!(device as any).has_screen;
+                  return (
+                    <div
+                      key={device.id}
+                      onClick={() => handlePlayOnDevice(device)}
+                      className={`p-3 rounded-xl border transition-colors cursor-pointer ${
+                        isCurrentActiveRemote
+                          ? 'bg-spotify-green/10 border-spotify-green/40'
+                          : isCast
+                            ? 'bg-amber-950/15 border-amber-500/20 hover:bg-amber-900/20'
+                            : isDlna
+                              ? 'bg-blue-950/15 border-blue-500/20 hover:bg-blue-900/20'
+                              : 'bg-white/5 border-white/5 hover:bg-white/10'
+                      }`}
+                    >
+                      <div className="flex items-center justify-between gap-2.5">
+                        <div className="flex items-center gap-3 min-w-0 flex-1">
+                          <div
+                            className={`p-2 rounded-lg shrink-0 ${
+                              isCurrentActiveRemote
+                                ? 'text-spotify-green bg-spotify-green/20'
+                                : isCast
+                                  ? 'text-amber-400 bg-amber-500/10'
+                                  : isDlna
+                                    ? 'text-blue-400 bg-blue-500/10'
+                                    : 'text-spotify-gray bg-white/5'
+                            }`}
+                          >
+                            {getDeviceIcon(device.device_type)}
+                          </div>
+                          <div className="min-w-0 flex-1">
+                            <p className="text-sm font-bold text-white leading-snug break-words">
+                              {device.name || 'Smart Speaker'}
+                            </p>
+                            <div className="flex flex-wrap items-center gap-1.5 mt-0.5">
+                              {isCast && (
+                                <span className="px-1.5 py-0.2 text-[9px] font-bold rounded bg-amber-500/20 text-amber-300 border border-amber-500/30 uppercase tracking-wider shrink-0">
+                                  {hasScreen ? 'Google Display' : 'Google Nest'}
+                                </span>
+                              )}
+                              {isDlna && (
+                                <span className="px-1.5 py-0.2 text-[9px] font-bold rounded bg-blue-500/20 text-blue-300 border border-blue-500/30 uppercase tracking-wider shrink-0">
+                                  {device.device_type === 'tv' ? 'Smart TV' : 'DLNA Audio'}
+                                </span>
+                              )}
+                              <span className="text-[11px] text-spotify-gray truncate">
+                                {device.is_playing ? (
+                                  <span className="text-spotify-green font-medium">
+                                    Playing • {device.current_track?.title || 'Audio'}
+                                  </span>
+                                ) : isCurrentActiveRemote ? (
+                                  <span className="text-spotify-green font-medium">
+                                    Connected • Ready to play
+                                  </span>
+                                ) : isCast ? (
+                                  <span className="text-amber-300/80">Tap to cast audio</span>
+                                ) : isDlna ? (
+                                  <span className="text-blue-300/80">Tap to cast here</span>
+                                ) : (
+                                  'Online'
+                                )}
+                              </span>
+                            </div>
+                          </div>
+                        </div>
+
+                        <div
+                          className="flex items-center gap-1.5 shrink-0"
+                          onClick={(e) => e.stopPropagation()}
+                        >
+                          {!isDlna && !isCast && (
+                            <button
+                              onClick={() => {
+                                selectRemoteDevice(device.id);
+                                onClose();
+                              }}
+                              className={`px-2.5 py-1 rounded-full text-xs font-semibold transition-colors ${
+                                isCurrentActiveRemote && isRemoteControlActive
+                                  ? 'bg-spotify-green text-black font-bold'
+                                  : 'bg-white/10 text-white hover:bg-white/20'
+                              }`}
+                              title="Control this device remotely"
+                            >
+                              {isCurrentActiveRemote && isRemoteControlActive
+                                ? 'Controlling'
+                                : 'Remote'}
+                            </button>
+                          )}
+                          {isCast && hasScreen && (
+                            <button
+                              onClick={() => handleLaunchTvPlayer(device)}
+                              className="p-1.5 sm:px-2.5 sm:py-1 rounded-full text-xs font-semibold bg-purple-500/20 text-purple-200 border border-purple-500/40 hover:bg-purple-600 hover:text-white transition-colors flex items-center gap-1"
+                              title="Open full AudioHub TV player with live synced lyrics and vinyl on this screen"
+                            >
+                              <Tv className="w-3.5 h-3.5" />
+                              <span className="hidden sm:inline">TV Player</span>
+                            </button>
+                          )}
+                          <button
+                            onClick={() => handlePlayOnDevice(device)}
+                            disabled={connectingDeviceId === device.id}
+                            className={`px-3 py-1.5 rounded-full text-xs font-semibold transition-colors flex items-center gap-1 disabled:opacity-60 ${
+                              isCurrentActiveRemote
+                                ? 'bg-spotify-green text-black font-bold'
+                                : isCast
+                                  ? 'bg-amber-500/20 text-amber-200 border border-amber-500/40 hover:bg-amber-500 hover:text-black font-medium'
+                                  : isDlna
+                                    ? 'bg-blue-600/30 text-blue-200 border border-blue-500/40 hover:bg-blue-500 hover:text-white'
+                                    : 'bg-white/10 text-white hover:bg-spotify-green hover:text-black'
+                            }`}
+                            title="Send playback to this device"
+                          >
+                            {connectingDeviceId === device.id ? (
+                              <>
+                                <Loader2 className="w-3 h-3 animate-spin" />
+                                <span>Connecting...</span>
+                              </>
+                            ) : isCurrentActiveRemote ? (
+                              'Connected'
+                            ) : isCast ? (
+                              'Cast'
+                            ) : isDlna ? (
+                              'Cast'
+                            ) : (
+                              'Play'
+                            )}
+                          </button>
+                        </div>
+                      </div>
+                    </div>
+                  );
+                })}
+              </div>
+            ) : (
+              <div className="p-3.5 rounded-xl bg-white/[0.03] border border-white/5 text-center">
+                <Radio className="w-5 h-5 text-spotify-gray mx-auto mb-1.5 opacity-60" />
+                <p className="text-xs text-white font-medium">No smart speakers or TVs found yet</p>
+                <p className="text-[11px] text-spotify-gray mt-0.5">
+                  Tap &ldquo;Scan Wi-Fi&rdquo; above to discover Google Cast &amp; DLNA speakers on
+                  your network.
+                </p>
+              </div>
+            )}
+          </div>
+
+          {/* Browser Cast SDK Section (Only shown when actively connected via Desktop Chrome Cast extension) */}
+          {isCastConnected && (
+            <div>
+              <span className="text-xs font-semibold text-spotify-gray uppercase tracking-wider block mb-2">
+                Browser Cast Session
+              </span>
+              <div className="p-3 rounded-xl border flex items-center justify-between transition-colors bg-spotify-green/10 border-spotify-green/40">
+                <div className="flex items-center gap-3 min-w-0 pr-2">
+                  <div className="p-2 rounded-lg text-spotify-green bg-spotify-green/20">
+                    <Cast className="w-4 h-4 animate-pulse" />
+                  </div>
+                  <div className="min-w-0">
+                    <p className="text-sm font-medium text-white truncate">
+                      {castDeviceName || 'Google Cast Speaker'}
+                    </p>
+                    <p className="text-[11px] text-spotify-gray">
+                      Streaming via browser Cast extension
+                    </p>
+                  </div>
+                </div>
+                <button
+                  onClick={endCastSession}
+                  className="px-3 py-1.5 rounded-full text-xs font-semibold transition-all bg-red-500/20 text-red-400 hover:bg-red-500/30"
+                >
+                  Disconnect
+                </button>
+              </div>
+            </div>
+          )}
+
           {/* Synchronized Multi-Device Speaker Group (Party Mode) */}
           <div
             className={`p-4 rounded-2xl border transition-all ${
@@ -333,7 +535,7 @@ export const DevicePickerModal: React.FC<DevicePickerModalProps> = ({ isOpen, on
                     )}
                   </div>
                   <p className="text-[11px] text-spotify-gray">
-                    Play music in lockstep sync across multiple phones & speakers
+                    Play music in lockstep sync across multiple phones &amp; speakers
                   </p>
                 </div>
               </div>
@@ -440,7 +642,7 @@ export const DevicePickerModal: React.FC<DevicePickerModalProps> = ({ isOpen, on
                 </div>
                 <div className="min-w-0">
                   <div className="flex items-center gap-2">
-                    <h4 className="text-white font-bold text-sm">Group Session & Jukebox</h4>
+                    <h4 className="text-white font-bold text-sm">Group Session &amp; Jukebox</h4>
                     {activeRoom && (
                       <span className="px-1.5 py-0.5 rounded text-[10px] font-bold bg-blue-500/20 text-blue-300 border border-blue-500/30 font-mono">
                         {activeRoom.code}
@@ -610,200 +812,6 @@ export const DevicePickerModal: React.FC<DevicePickerModalProps> = ({ isOpen, on
               <p className="text-[11px] text-spotify-gray/70 mt-1.5 italic">
                 Device sink selection is supported on Chrome, Edge, and Opera.
               </p>
-            )}
-          </div>
-
-          {/* Google Cast Section */}
-          <div>
-            <span className="text-xs font-semibold text-spotify-gray uppercase tracking-wider block mb-2">
-              Google Cast
-            </span>
-            <div
-              className={`p-3 rounded-xl border flex items-center justify-between transition-colors ${
-                isCastConnected
-                  ? 'bg-spotify-green/10 border-spotify-green/40'
-                  : 'bg-white/5 border-white/5'
-              }`}
-            >
-              <div className="flex items-center gap-3 min-w-0 pr-2">
-                <div
-                  className={`p-2 rounded-lg ${isCastConnected ? 'text-spotify-green bg-spotify-green/20' : 'text-spotify-gray bg-white/5'}`}
-                >
-                  <Cast className={`w-4 h-4 ${isCastConnected ? 'animate-pulse' : ''}`} />
-                </div>
-                <div className="min-w-0">
-                  <p className="text-sm font-medium text-white truncate">
-                    {isCastConnected
-                      ? castDeviceName || 'Google Cast Speaker'
-                      : 'Google Cast Device'}
-                  </p>
-                  <p className="text-[11px] text-spotify-gray">
-                    {isCastConnected
-                      ? 'Streaming to Nest / Chromecast'
-                      : 'Cast to smart speakers & displays'}
-                  </p>
-                </div>
-              </div>
-              <button
-                onClick={isCastConnected ? endCastSession : requestCastSession}
-                className={`px-3 py-1.5 rounded-full text-xs font-semibold transition-all ${
-                  isCastConnected
-                    ? 'bg-red-500/20 text-red-400 hover:bg-red-500/30'
-                    : 'bg-white text-black hover:bg-spotify-green hover:text-white'
-                }`}
-              >
-                {isCastConnected ? 'Disconnect' : 'Connect'}
-              </button>
-            </div>
-          </div>
-
-          {/* Smart TVs, Speakers & Connect Devices Section */}
-          <div>
-            <div className="flex items-center justify-between mb-2">
-              <span className="text-xs font-semibold text-spotify-gray uppercase tracking-wider">
-                Smart TVs, Speakers & Devices
-              </span>
-              <button
-                type="button"
-                onClick={handleScanNetwork}
-                disabled={isScanning}
-                className="text-[11px] text-spotify-green hover:underline flex items-center gap-1 font-medium transition-opacity disabled:opacity-50"
-                title="Scan home Wi-Fi for Smart TVs and DLNA speakers"
-              >
-                <RefreshCw className={`w-3 h-3 ${isScanning ? 'animate-spin' : ''}`} />
-                <span>{isScanning ? 'Scanning...' : 'Scan Wi-Fi'}</span>
-              </button>
-            </div>
-
-            {remoteDevices.length > 0 ? (
-              <div className="space-y-1.5">
-                {remoteDevices.map((device) => {
-                  const isCurrentActiveRemote = activeRemoteDevice?.id === device.id;
-                  const isDlna = !!(device as any).is_dlna;
-                  const isCast = !!(device as any).is_cast;
-                  const hasScreen = !!(device as any).has_screen;
-                  return (
-                    <div
-                      key={device.id}
-                      className={`p-3 rounded-xl border transition-colors flex items-center justify-between ${
-                        isCurrentActiveRemote
-                          ? 'bg-spotify-green/10 border-spotify-green/30'
-                          : isCast
-                            ? 'bg-amber-950/15 border-amber-500/20 hover:bg-amber-900/20'
-                            : isDlna
-                              ? 'bg-blue-950/15 border-blue-500/20 hover:bg-blue-900/20'
-                              : 'bg-white/5 border-white/5 hover:bg-white/10'
-                      }`}
-                    >
-                      <div className="flex items-center gap-3 min-w-0 pr-2">
-                        <div
-                          className={`p-2 rounded-lg ${
-                            isCast
-                              ? 'text-amber-400 bg-amber-500/10'
-                              : isDlna
-                                ? 'text-blue-400 bg-blue-500/10'
-                                : 'text-spotify-gray bg-white/5'
-                          }`}
-                        >
-                          {getDeviceIcon(device.device_type)}
-                        </div>
-                        <div className="min-w-0">
-                          <div className="flex items-center gap-1.5">
-                            <p className="text-sm font-medium text-white truncate">{device.name}</p>
-                            {isCast && (
-                              <span className="px-1.5 py-0.2 text-[9px] font-bold rounded bg-amber-500/20 text-amber-300 border border-amber-500/30 uppercase tracking-wider shrink-0">
-                                {hasScreen ? 'Google Display' : 'Google Nest'}
-                              </span>
-                            )}
-                            {isDlna && (
-                              <span className="px-1.5 py-0.2 text-[9px] font-bold rounded bg-blue-500/20 text-blue-300 border border-blue-500/30 uppercase tracking-wider shrink-0">
-                                {device.device_type === 'tv' ? 'Smart TV' : 'DLNA Audio'}
-                              </span>
-                            )}
-                          </div>
-                          <p className="text-[11px] text-spotify-gray truncate">
-                            {device.is_playing ? (
-                              <span className="text-spotify-green font-medium">
-                                Playing • {device.current_track?.title || 'Audio'}
-                              </span>
-                            ) : isCast ? (
-                              <span className="text-amber-300/80">Cast Ready • Tap Cast Audio</span>
-                            ) : isDlna ? (
-                              <span className="text-blue-300/80">Cast Ready • Tap Cast Here</span>
-                            ) : (
-                              'Online'
-                            )}
-                          </p>
-                        </div>
-                      </div>
-                      <div className="flex items-center gap-1.5 shrink-0">
-                        {!isDlna && !isCast && (
-                          <button
-                            onClick={() => {
-                              selectRemoteDevice(device.id);
-                              onClose();
-                            }}
-                            className={`px-2.5 py-1 rounded-full text-xs font-semibold transition-colors ${
-                              isCurrentActiveRemote && isRemoteControlActive
-                                ? 'bg-spotify-green text-black font-bold'
-                                : 'bg-white/10 text-white hover:bg-white/20'
-                            }`}
-                            title="Control this device remotely"
-                          >
-                            {isCurrentActiveRemote && isRemoteControlActive
-                              ? 'Controlling'
-                              : 'Remote'}
-                          </button>
-                        )}
-                        {isCast && hasScreen && (
-                          <button
-                            onClick={() => handleLaunchTvPlayer(device)}
-                            className="px-2.5 py-1 rounded-full text-xs font-semibold bg-purple-500/20 text-purple-200 border border-purple-500/40 hover:bg-purple-600 hover:text-white transition-colors flex items-center gap-1"
-                            title="Open full AudioHub TV player with live synced lyrics and vinyl on this screen"
-                          >
-                            <Tv className="w-3 h-3" />
-                            <span>TV Player</span>
-                          </button>
-                        )}
-                        <button
-                          onClick={() => handlePlayOnDevice(device)}
-                          disabled={connectingDeviceId === device.id}
-                          className={`px-2.5 py-1 rounded-full text-xs font-semibold transition-colors flex items-center gap-1 disabled:opacity-60 ${
-                            isCast
-                              ? 'bg-amber-500/20 text-amber-200 border border-amber-500/40 hover:bg-amber-500 hover:text-black font-medium'
-                              : isDlna
-                                ? 'bg-blue-600/30 text-blue-200 border border-blue-500/40 hover:bg-blue-500 hover:text-white'
-                                : 'bg-white/10 text-white hover:bg-spotify-green hover:text-black'
-                          }`}
-                          title="Send playback to this device"
-                        >
-                          {connectingDeviceId === device.id ? (
-                            <>
-                              <Loader2 className="w-3 h-3 animate-spin" />
-                              <span>Connecting...</span>
-                            </>
-                          ) : isCast ? (
-                            'Cast Audio'
-                          ) : isDlna ? (
-                            'Cast Here'
-                          ) : (
-                            'Play Here'
-                          )}
-                        </button>
-                      </div>
-                    </div>
-                  );
-                })}
-              </div>
-            ) : (
-              <div className="p-3.5 rounded-xl bg-white/[0.03] border border-white/5 text-center">
-                <Radio className="w-5 h-5 text-spotify-gray mx-auto mb-1.5 opacity-60" />
-                <p className="text-xs text-white font-medium">No other AudioHub devices online</p>
-                <p className="text-[11px] text-spotify-gray mt-0.5">
-                  Sign in to AudioHub on your phone, tablet, or another browser to hand off playback
-                  or control remotely.
-                </p>
-              </div>
             )}
           </div>
         </div>

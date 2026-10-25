@@ -851,15 +851,6 @@ export const ConnectProvider: React.FC<{ children: React.ReactNode }> = ({ child
   }, [activeRoom?.code, currentDeviceId]);
 
   const transferPlayback = (targetDeviceId: string) => {
-    if (!currentTrack) {
-      window.dispatchEvent(
-        new CustomEvent('audiohub:toast', {
-          detail: { message: 'Pick a track to stream to this device.' },
-        }),
-      );
-      return;
-    }
-
     // Pause locally first so local isPlaying becomes false before engaging remote control
     if (isPlaying) {
       togglePlay();
@@ -867,6 +858,10 @@ export const ConnectProvider: React.FC<{ children: React.ReactNode }> = ({ child
 
     // Select remote device so phone controls it
     selectRemoteDevice(targetDeviceId);
+
+    if (!currentTrack) {
+      return;
+    }
 
     const activeQueue = queue && queue.length > 0 ? queue : [currentTrack];
 

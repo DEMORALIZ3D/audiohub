@@ -1,4 +1,4 @@
-const CACHE_NAME = 'azify-v10';
+const CACHE_NAME = 'audiohub-v12';
 
 self.addEventListener('install', () => {
   self.skipWaiting();
