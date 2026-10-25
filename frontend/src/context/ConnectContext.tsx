@@ -2,6 +2,7 @@ import type React from 'react';
 import { createContext, useContext, useEffect, useMemo, useRef, useState } from 'react';
 import type { ConnectDevice, Track } from '../types';
 import { detectDeviceNameFromUa, detectDeviceTypeFromUa } from '../utils/deviceUtils';
+import { resolveDisplayTrack } from '../utils/formatters';
 import { timeSync } from '../utils/timeSync';
 import { usePlayer } from './PlayerContext';
 
@@ -278,6 +279,68 @@ export const ConnectProvider: React.FC<{ children: React.ReactNode }> = ({ child
   const activeRemoteDeviceRef = useRef(activeRemoteDevice);
   activeRemoteDeviceRef.current = activeRemoteDevice;
 
+  // Holds short-lived optimistic state for Cast/DLNA devices while _do_play connects
+  const optimisticLockRef = useRef<
+    Record<
+      string,
+      {
+        track?: Track | null;
+        is_playing?: boolean;
+        position_seconds?: number;
+        expiresAt: number;
+      }
+    >
+  >({});
+
+  const mergeIncomingDeviceList = (
+    incomingRaw: any[],
+    prevDevices: ConnectDevice[],
+    preserveMissingNetDevs = false,
+  ): ConnectDevice[] => {
+    const now = Date.now();
+    const mapped: ConnectDevice[] = incomingRaw.map((raw: any) => {
+      const d: ConnectDevice = {
+        ...raw,
+        is_current_device: raw.id === currentDeviceId,
+      };
+      const prevDev = prevDevices.find((p) => p.id === d.id);
+      const lock = optimisticLockRef.current[d.id];
+
+      if (lock && now < lock.expiresAt) {
+        if (lock.track && (!d.current_track || d.current_track.id !== lock.track.id)) {
+          d.current_track = lock.track;
+          d.is_playing = lock.is_playing ?? true;
+          d.is_active = true;
+          if (typeof lock.position_seconds === 'number') {
+            d.position_seconds = lock.position_seconds;
+          }
+          if (lock.track.duration_seconds && !d.duration_seconds) {
+            d.duration_seconds = lock.track.duration_seconds;
+          }
+        } else if (typeof lock.is_playing === 'boolean' && !lock.track) {
+          d.is_playing = lock.is_playing;
+        }
+      }
+
+      if (d.current_track) {
+        const fallback =
+          (currentTrackRef.current?.id === d.current_track.id ? currentTrackRef.current : null) ||
+          (prevDev?.current_track?.id === d.current_track.id ? prevDev.current_track : null);
+        d.current_track = resolveDisplayTrack(d.current_track, fallback) || d.current_track;
+      }
+      return d;
+    });
+
+    if (preserveMissingNetDevs) {
+      const incomingIds = new Set(mapped.map((d) => d.id));
+      const preserved = prevDevices.filter(
+        (d: any) => (d.is_cast || d.is_dlna) && !incomingIds.has(d.id),
+      );
+      return [...mapped, ...preserved];
+    }
+    return mapped;
+  };
+
   const selectRemoteDevice = (deviceId: string) => {
     setSelectedRemoteDeviceId(deviceId);
     selectedRemoteDeviceIdRef.current = deviceId;
@@ -386,8 +449,9 @@ export const ConnectProvider: React.FC<{ children: React.ReactNode }> = ({ child
     }).catch(() => {});
   };
 
-  // Keep state synced on playback changes
+  // Keep state synced on playback changes (skip broadcasting local track changes when controlling a remote device)
   useEffect(() => {
+    if (isRemoteControlActiveRef.current && !isPlaying) return;
     sendState();
   }, [isPlaying, currentTrack?.id, Math.floor(currentTime / 5), volume]);
 
@@ -400,12 +464,7 @@ export const ConnectProvider: React.FC<{ children: React.ReactNode }> = ({ child
       if (res.ok) {
         const data = await res.json();
         if (Array.isArray(data.devices)) {
-          setOnlineDevices(
-            data.devices.map((d: any) => ({
-              ...d,
-              is_current_device: d.id === currentDeviceId,
-            })),
-          );
+          setOnlineDevices((prev) => mergeIncomingDeviceList(data.devices, prev, false));
         }
       }
     } catch (e) {
@@ -452,18 +511,7 @@ export const ConnectProvider: React.FC<{ children: React.ReactNode }> = ({ child
           try {
             const msg = JSON.parse(event.data);
             if (msg.type === 'device_list' && Array.isArray(msg.devices)) {
-              setOnlineDevices((prev) => {
-                const incoming = msg.devices.map((d: any) => ({
-                  ...d,
-                  is_current_device: d.id === currentDeviceId,
-                }));
-                const incomingIds = new Set(incoming.map((d: any) => d.id));
-                // Preserve any Cast/DLNA devices if omitted from a partial broadcast
-                const preservedNetDevs = prev.filter(
-                  (d: any) => (d.is_cast || d.is_dlna) && !incomingIds.has(d.id),
-                );
-                return [...incoming, ...preservedNetDevs];
-              });
+              setOnlineDevices((prev) => mergeIncomingDeviceList(msg.devices, prev, true));
             } else if (msg.type === 'command') {
               const { action, data } = msg;
               if (action === 'play' && !isPlayingRef.current) togglePlayRef.current();
@@ -480,8 +528,16 @@ export const ConnectProvider: React.FC<{ children: React.ReactNode }> = ({ child
               }
             } else if (msg.type === 'remote_track_changed') {
               const targetId = msg.target_id;
-              const nextTrackObj = msg.track;
-              if (nextTrackObj) {
+              const rawNextTrack = msg.track;
+              if (rawNextTrack) {
+                const nextTrackObj =
+                  resolveDisplayTrack(rawNextTrack, currentTrackRef.current) || rawNextTrack;
+                optimisticLockRef.current[targetId] = {
+                  track: nextTrackObj,
+                  is_playing: true,
+                  position_seconds: 0,
+                  expiresAt: Date.now() + 5000,
+                };
                 setOnlineDevices((prev) =>
                   prev.map((d) =>
                     d.id === targetId
@@ -619,26 +675,58 @@ export const ConnectProvider: React.FC<{ children: React.ReactNode }> = ({ child
   }, [currentDeviceId, currentDeviceName]);
 
   const controlRemoteDevice = (targetDeviceId: string, action: string, data?: any) => {
-    // 1. Send via WebSocket
-    if (wsRef.current && wsRef.current.readyState === WebSocket.OPEN) {
+    const resolvedTrack =
+      action === 'play_track' && data?.track
+        ? resolveDisplayTrack(data.track, currentTrackRef.current) || data.track
+        : undefined;
+    const payloadData = resolvedTrack ? { ...data, track: resolvedTrack } : data;
+
+    if (action === 'play_track' && resolvedTrack) {
+      optimisticLockRef.current[targetDeviceId] = {
+        track: resolvedTrack,
+        is_playing: true,
+        position_seconds: typeof data?.position === 'number' ? data.position : 0,
+        expiresAt: Date.now() + 8000,
+      };
+    } else if (action === 'pause') {
+      optimisticLockRef.current[targetDeviceId] = {
+        ...optimisticLockRef.current[targetDeviceId],
+        is_playing: false,
+        expiresAt: Date.now() + 4000,
+      };
+    } else if (action === 'play') {
+      optimisticLockRef.current[targetDeviceId] = {
+        ...optimisticLockRef.current[targetDeviceId],
+        is_playing: true,
+        expiresAt: Date.now() + 4000,
+      };
+    }
+
+    // 1. Send via WebSocket (for browser/app connect peers)
+    if (
+      wsRef.current &&
+      wsRef.current.readyState === WebSocket.OPEN &&
+      !targetDeviceId.startsWith('cast_') &&
+      !targetDeviceId.startsWith('dlna_')
+    ) {
       wsRef.current.send(
         JSON.stringify({
           type: 'command',
           target_id: targetDeviceId,
           action,
-          data,
+          data: payloadData,
         }),
       );
     }
 
-    // 2. Dual-transport backup via REST
+    // 2. Authoritative REST command for Cast, DLNA, and all remote targets
     fetch('/api/v1/connect/command', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({
         target_id: targetDeviceId,
         action,
-        data,
+        data: payloadData,
         user_id: localStorage.getItem('audiohub_user_id') || undefined,
       }),
     }).catch(() => {});
@@ -648,12 +736,12 @@ export const ConnectProvider: React.FC<{ children: React.ReactNode }> = ({ child
       prev.map((d) => {
         if (d.id === targetDeviceId) {
           const next = { ...d };
-          if (action === 'play_track' && data?.track) {
-            next.current_track = data.track;
+          if (action === 'play_track' && resolvedTrack) {
+            next.current_track = resolvedTrack;
             next.is_playing = true;
             next.is_active = true;
-            next.position_seconds = typeof data.position === 'number' ? data.position : 0;
-            next.duration_seconds = data.track.duration_seconds || next.duration_seconds || 0;
+            next.position_seconds = typeof data?.position === 'number' ? data.position : 0;
+            next.duration_seconds = resolvedTrack.duration_seconds || next.duration_seconds || 0;
           } else if (action === 'toggle_play') {
             next.is_playing = !next.is_playing;
           } else if (action === 'play') {

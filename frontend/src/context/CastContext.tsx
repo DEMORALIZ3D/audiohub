@@ -1,6 +1,7 @@
 import type React from 'react';
 import { createContext, useCallback, useContext, useEffect, useRef, useState } from 'react';
 import type { Track } from '../types';
+import { resolveTrackCoverUrl } from '../utils/formatters';
 
 declare global {
   interface Window {
@@ -223,10 +224,11 @@ export const CastProvider: React.FC<{ children: React.ReactNode }> = ({ children
       mediaInfo.metadata.title = track.title;
       mediaInfo.metadata.artist = track.artist;
       if (track.album) mediaInfo.metadata.albumName = track.album;
-      if (track.cover_url) {
-        const fullCover = track.cover_url.startsWith('/')
-          ? `${window.location.origin}${track.cover_url}`
-          : track.cover_url;
+      const resolvedCover = resolveTrackCoverUrl(track);
+      if (resolvedCover) {
+        const fullCover = resolvedCover.startsWith('/')
+          ? `${window.location.origin}${resolvedCover}`
+          : resolvedCover;
         mediaInfo.metadata.images = [{ url: fullCover }];
       }
 

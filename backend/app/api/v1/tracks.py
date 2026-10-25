@@ -1,13 +1,24 @@
-from fastapi import APIRouter, Depends, HTTPException
+from fastapi import APIRouter, Depends, HTTPException, Response
+from fastapi.responses import RedirectResponse
 from sqlalchemy.orm import Session
 from pydantic import BaseModel
 from typing import List, Optional, Dict, Any
 
 from ...database import get_db
 from ...models import User, Track, LikedSong, ListeningHistory, utc_now
+from ...services.cover_resolver import cover_resolver, sanitize_cover_url
 from .auth import get_current_user
 
 router = APIRouter()
+
+FALLBACK_COVER_SVG = """<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 400 400" width="400" height="400">
+  <rect width="400" height="400" fill="#121216"/>
+  <circle cx="200" cy="200" r="170" fill="#18181f" stroke="#2a2a35" stroke-width="4"/>
+  <circle cx="200" cy="200" r="135" fill="none" stroke="#22222c" stroke-width="2"/>
+  <circle cx="200" cy="200" r="100" fill="none" stroke="#22222c" stroke-width="2"/>
+  <circle cx="200" cy="200" r="62" fill="#1ed760"/>
+  <circle cx="200" cy="200" r="16" fill="#121216"/>
+</svg>"""
 
 class TrackCreateOrUpdate(BaseModel):
     id: str
@@ -25,8 +36,11 @@ def ensure_track(
     db: Session = Depends(get_db)
 ):
     """
-    Ensure track metadata exists in database before liking or adding to playlist.
+    Ensure track metadata exists in database before liking, streaming, or adding to playlist.
     """
+    clean_source_id = data.source_id or data.id.replace("yt_", "").replace("dz_", "")
+    clean_cover = sanitize_cover_url(data.cover_url, track_id=data.id, source_id=clean_source_id)
+
     track = db.query(Track).filter(Track.id == data.id).first()
     if not track:
         track = Track(
@@ -35,9 +49,9 @@ def ensure_track(
             artist=data.artist,
             album=data.album,
             duration_seconds=data.duration_seconds,
-            cover_url=data.cover_url,
+            cover_url=clean_cover or None,
             source_type=data.source_type,
-            source_id=data.source_id or data.id.replace("yt_", "").replace("dz_", ""),
+            source_id=clean_source_id,
             is_cached=False
         )
         try:
@@ -48,21 +62,43 @@ def ensure_track(
             db.rollback()
             track = db.query(Track).filter(Track.id == data.id).first()
     else:
-        # If existing record had Unknown Track or Unknown Artist, heal it with incoming metadata
-        needs_repair = not track.title or track.title == "Unknown Track" or not track.artist or track.artist == "Unknown Artist"
-        if needs_repair and data.title and data.title != "Unknown Track":
+        changed = False
+        needs_title = not track.title or track.title in ("Unknown Track", "Music", "Audio")
+        if needs_title and data.title and data.title not in ("Unknown Track", "Music"):
             track.title = data.title
-            if data.artist and data.artist != "Unknown Artist":
-                track.artist = data.artist
-            if data.album:
-                track.album = data.album
-            if data.cover_url:
-                track.cover_url = data.cover_url
-            if track.source_id in ["QQp0uV11d1g", "PzsCRfat_QQ"]:
-                track.source_type = data.source_type or ("deezer" if track.id.startswith("dz_") else "youtube")
-                track.source_id = data.source_id or track.id.replace("dz_", "").replace("yt_", "")
+            changed = True
+
+        needs_artist = not track.artist or track.artist in ("Unknown Artist", "AudioHub")
+        if needs_artist and data.artist and data.artist not in ("Unknown Artist", "AudioHub"):
+            track.artist = data.artist
+            changed = True
+
+        if (not track.album or track.album in ("Single", "Liked Songs")) and data.album:
+            track.album = data.album
+            changed = True
+
+        if (not track.duration_seconds or track.duration_seconds == 0) and data.duration_seconds:
+            track.duration_seconds = data.duration_seconds
+            changed = True
+
+        if clean_cover and (not track.cover_url or "?sqp=" in (track.cover_url or "")):
+            track.cover_url = clean_cover
+            changed = True
+        elif not track.cover_url:
+            fallback_cov = sanitize_cover_url("", track_id=track.id, source_id=track.source_id)
+            if fallback_cov:
+                track.cover_url = fallback_cov
+                changed = True
+
+        if track.source_id in ["QQp0uV11d1g", "PzsCRfat_QQ"]:
+            track.source_type = data.source_type or ("deezer" if track.id.startswith("dz_") else "youtube")
+            track.source_id = clean_source_id
+            changed = True
+
+        if changed:
             db.commit()
             db.refresh(track)
+
     return {
         "id": track.id,
         "title": track.title,
@@ -72,6 +108,62 @@ def ensure_track(
         "cover_url": track.cover_url,
         "is_cached": track.is_cached
     }
+
+
+@router.get("/{track_id}/cover")
+async def get_track_cover(
+    track_id: str,
+    title: Optional[str] = None,
+    artist: Optional[str] = None,
+    db: Session = Depends(get_db)
+):
+    """
+    Resolves and redirects to the track's album cover art (healing missing DB cover_url on the fly).
+    Falls back to an embedded SVG vinyl disc so <img> and Cast receivers never show a broken image.
+    """
+    track = db.query(Track).filter(Track.id == track_id).first()
+    cover = sanitize_cover_url(
+        track.cover_url if track else None,
+        track_id=track_id,
+        source_id=track.source_id if track else None,
+    )
+
+    if track and cover and cover != track.cover_url:
+        track.cover_url = cover
+        try:
+            db.commit()
+        except Exception:
+            db.rollback()
+
+    if not cover:
+        lookup_artist = (track.artist if track else None) or artist or ""
+        lookup_title = (track.title if track else None) or title or ""
+        res = await cover_resolver.fetch_cover(
+            lookup_artist,
+            lookup_title,
+            track_id=track_id,
+            source_id=track.source_id if track else None,
+        )
+        if res and res.get("cover_url"):
+            cover = sanitize_cover_url(
+                res["cover_url"],
+                track_id=track_id,
+                source_id=track.source_id if track else None,
+            )
+            if track and cover:
+                track.cover_url = cover
+                if not track.album and res.get("album"):
+                    track.album = res["album"]
+                try:
+                    db.commit()
+                except Exception:
+                    db.rollback()
+
+    if cover and cover.startswith("http"):
+        return RedirectResponse(url=cover, status_code=302)
+
+    return Response(content=FALLBACK_COVER_SVG, media_type="image/svg+xml")
+
 
 @router.get("/resolve-share")
 async def resolve_shared_url(
@@ -87,6 +179,14 @@ async def resolve_shared_url(
     if not track_dict:
         raise HTTPException(status_code=400, detail="Could not resolve shared track link")
 
+    clean_cov = sanitize_cover_url(
+        track_dict.get("cover_url", ""),
+        track_id=track_dict.get("id"),
+        source_id=track_dict.get("source_id"),
+    )
+    if clean_cov:
+        track_dict["cover_url"] = clean_cov
+
     # Ensure track in database
     track = db.query(Track).filter(Track.id == track_dict["id"]).first()
     if not track:
@@ -96,7 +196,7 @@ async def resolve_shared_url(
             artist=track_dict["artist"],
             album=track_dict.get("album", ""),
             duration_seconds=track_dict.get("duration_seconds", 0),
-            cover_url=track_dict.get("cover_url", ""),
+            cover_url=clean_cov,
             source_type=track_dict.get("source_type", "youtube"),
             source_id=track_dict.get("source_id", ""),
             is_cached=False
@@ -124,15 +224,16 @@ def toggle_like(
     # Ensure track exists in database
     track = db.query(Track).filter(Track.id == track_id).first()
     if not track and track_data:
+        clean_sid = track_data.source_id or track_id.replace("yt_", "").replace("dz_", "")
         track = Track(
             id=track_id,
             title=track_data.title,
             artist=track_data.artist,
             album=track_data.album,
             duration_seconds=track_data.duration_seconds,
-            cover_url=track_data.cover_url,
+            cover_url=sanitize_cover_url(track_data.cover_url, track_id=track_id, source_id=clean_sid) or None,
             source_type=track_data.source_type,
-            source_id=track_data.source_id or track_id.replace("yt_", "").replace("dz_", ""),
+            source_id=clean_sid,
             is_cached=False
         )
         try:
@@ -141,16 +242,23 @@ def toggle_like(
         except Exception:
             db.rollback()
             track = db.query(Track).filter(Track.id == track_id).first()
-    elif track and track_data and (track.title == "Unknown Track" or not track.title):
-        track.title = track_data.title
-        track.artist = track_data.artist
-        if track_data.album:
+    elif track and track_data:
+        changed = False
+        if track.title == "Unknown Track" or not track.title:
+            track.title = track_data.title
+            track.artist = track_data.artist
+            changed = True
+        if not track.album and track_data.album:
             track.album = track_data.album
-        if track_data.duration_seconds:
+            changed = True
+        if not track.duration_seconds and track_data.duration_seconds:
             track.duration_seconds = track_data.duration_seconds
-        if track_data.cover_url:
-            track.cover_url = track_data.cover_url
-        db.commit()
+            changed = True
+        if not track.cover_url and track_data.cover_url:
+            track.cover_url = sanitize_cover_url(track_data.cover_url, track_id=track.id, source_id=track.source_id)
+            changed = True
+        if changed:
+            db.commit()
 
     liked = db.query(LikedSong).filter(
         LikedSong.user_id == user.id,

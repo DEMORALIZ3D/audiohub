@@ -2,6 +2,7 @@ import { Disc3, Heart, Loader2, Pause, Play, Speaker } from 'lucide-react';
 import type React from 'react';
 import { useConnect } from '../context/ConnectContext';
 import { usePlayer } from '../context/PlayerContext';
+import { resolveDisplayTrack } from '../utils/formatters';
 import { navigateToArtist } from '../utils/navigation';
 import { useVinylArtPreference } from '../utils/vinylSettings';
 
@@ -26,12 +27,17 @@ export const MobileMiniPlayer: React.FC<MobileMiniPlayerProps> = ({ onExpand }) 
   const [isVinylArt, setVinylArt] = useVinylArtPreference();
 
   // Determine active track and play status (Remote or Local)
-  const isRemote = isRemoteControlActive && !!activeRemoteDevice?.current_track;
-  const activeTrack = isRemote ? activeRemoteDevice.current_track! : currentTrack;
-  const activePlaying = isRemote ? !!activeRemoteDevice.is_playing : isPlaying;
-  const activeCurrentTime = isRemote ? activeRemoteDevice.position_seconds || 0 : currentTime;
+  const isRemote = isRemoteControlActive && !!activeRemoteDevice;
+  const activeTrack = isRemote
+    ? resolveDisplayTrack(activeRemoteDevice?.current_track, currentTrack)
+    : resolveDisplayTrack(currentTrack);
+  const activePlaying = isRemote ? !!activeRemoteDevice?.is_playing : isPlaying;
+  const activeCurrentTime = isRemote ? activeRemoteDevice?.position_seconds || 0 : currentTime;
   const activeDuration = isRemote
-    ? activeRemoteDevice.duration_seconds || activeRemoteDevice.current_track?.duration_seconds || 0
+    ? activeRemoteDevice?.duration_seconds ||
+      activeRemoteDevice?.current_track?.duration_seconds ||
+      activeTrack?.duration_seconds ||
+      0
     : duration;
   const handleTogglePlay = isRemote ? remoteTogglePlay : togglePlay;
 
@@ -93,6 +99,12 @@ export const MobileMiniPlayer: React.FC<MobileMiniPlayerProps> = ({ onExpand }) 
                         src={activeTrack.cover_url}
                         alt=""
                         className="w-full h-full object-cover"
+                        onError={(e) => {
+                          const fallback = `/api/v1/tracks/${encodeURIComponent(activeTrack.id)}/cover`;
+                          if (!e.currentTarget.src.includes('/api/v1/tracks/')) {
+                            e.currentTarget.src = fallback;
+                          }
+                        }}
                       />
                     ) : (
                       <div className="text-[8px]">🎵</div>
@@ -109,7 +121,17 @@ export const MobileMiniPlayer: React.FC<MobileMiniPlayerProps> = ({ onExpand }) 
                 />
               </>
             ) : activeTrack.cover_url ? (
-              <img src={activeTrack.cover_url} alt="" className="w-full h-full object-cover" />
+              <img
+                src={activeTrack.cover_url}
+                alt=""
+                className="w-full h-full object-cover"
+                onError={(e) => {
+                  const fallback = `/api/v1/tracks/${encodeURIComponent(activeTrack.id)}/cover`;
+                  if (!e.currentTarget.src.includes('/api/v1/tracks/')) {
+                    e.currentTarget.src = fallback;
+                  }
+                }}
+              />
             ) : (
               <div className="w-full h-full flex items-center justify-center text-xs">🎵</div>
             )}
@@ -134,7 +156,10 @@ export const MobileMiniPlayer: React.FC<MobileMiniPlayerProps> = ({ onExpand }) 
           ) : isRemote && activeRemoteDevice ? (
             <span className="text-[11px] text-spotify-green font-medium truncate flex items-center gap-1">
               <span className="w-1.5 h-1.5 rounded-full bg-spotify-green animate-pulse inline-block shrink-0" />
-              <span className="truncate">{activeRemoteDevice.name} (Speakers)</span>
+              <span className="truncate">
+                {activeTrack.artist ? `${activeTrack.artist} • ` : ''}
+                {activeRemoteDevice.name}
+              </span>
             </span>
           ) : (
             <span

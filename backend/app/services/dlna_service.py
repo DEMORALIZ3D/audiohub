@@ -212,7 +212,7 @@ class DlnaService:
             return [d.to_dict() for d in self.devices.values()]
 
         async with self._scan_lock:
-            if not force and (now - self.last_scan_time) < 45.0 and self.devices:
+            if not force and (time.time() - self.last_scan_time) < 45.0 and self.devices:
                 return [d.to_dict() for d in self.devices.values()]
 
             limits = httpx.Limits(max_connections=150, max_keepalive_connections=30)
@@ -360,6 +360,75 @@ class DlnaService:
             }]
             dev.queue_index = 0
 
+        resolved_duration = duration_seconds
+        try:
+            from ..database import SessionLocal
+            from ..models import Track
+            from .cover_resolver import cover_resolver, sanitize_cover_url
+
+            db = SessionLocal()
+            try:
+                db_track = db.query(Track).filter(Track.id == track_id).first()
+                source_id_hint = db_track.source_id if db_track else None
+                if db_track:
+                    if (not title or title in ("Unknown Track", "Music")) and db_track.title:
+                        title = db_track.title
+                    if (not artist or artist in ("Unknown Artist", "AudioHub")) and db_track.artist:
+                        artist = db_track.artist
+                    if not album and db_track.album:
+                        album = db_track.album
+                    if not cover_url and db_track.cover_url:
+                        cover_url = db_track.cover_url
+                    if not resolved_duration and db_track.duration_seconds:
+                        resolved_duration = int(db_track.duration_seconds)
+
+                cover_url = sanitize_cover_url(cover_url, track_id=track_id, source_id=source_id_hint)
+                if not cover_url:
+                    cov_res = await cover_resolver.fetch_cover(
+                        artist, title, track_id=track_id, source_id=source_id_hint
+                    )
+                    if cov_res and cov_res.get("cover_url"):
+                        cover_url = sanitize_cover_url(
+                            cov_res["cover_url"], track_id=track_id, source_id=source_id_hint
+                        )
+                        if not album and cov_res.get("album"):
+                            album = cov_res["album"]
+                        if db_track and cover_url:
+                            db_track.cover_url = cover_url
+                            db.commit()
+            finally:
+                db.close()
+        except Exception as e:
+            logger.debug(f"DLNA DB track ensure warning: {e}")
+
+        if dev.queue and 0 <= dev.queue_index < len(dev.queue):
+            q_item = dev.queue[dev.queue_index]
+            if q_item.get("id") == track_id:
+                q_item["title"] = title
+                q_item["artist"] = artist
+                if album:
+                    q_item["album"] = album
+                if cover_url:
+                    q_item["cover_url"] = cover_url
+                if resolved_duration:
+                    q_item["duration_seconds"] = resolved_duration
+
+        dev.current_track = {
+            "id": track_id,
+            "title": title or "Unknown Track",
+            "artist": artist or "Unknown Artist",
+            "album": album,
+            "cover_url": cover_url,
+            "duration_seconds": resolved_duration,
+        }
+        dev.is_playing = True
+        dev.manually_stopped = False
+        dev.started_at = time.time()
+        dev.base_position = float(position_seconds or 0)
+        dev.position_seconds = float(position_seconds or 0)
+        dev.duration_seconds = float(resolved_duration or 0)
+        dev.last_seen = time.time()
+
         q_params = []
         if title:
             q_params.append(f"title={urllib.parse.quote(title)}")
@@ -374,9 +443,16 @@ class DlnaService:
         qs = f"?{'&'.join(q_params)}" if q_params else ""
         stream_url = f"http://{self.lan_host}:{self.lan_port}/api/v1/stream/{track_id}{qs}"
 
+        full_cover = cover_url
+        if full_cover and full_cover.startswith("/"):
+            full_cover = f"http://{self.lan_host}:{self.lan_port}{full_cover}"
+        elif not full_cover:
+            full_cover = f"http://{self.lan_host}:{self.lan_port}/api/v1/tracks/{urllib.parse.quote(track_id)}/cover"
+
         clean_title = html.escape(title or "Unknown Track")
         clean_artist = html.escape(artist or "Unknown Artist")
         clean_album = html.escape(album or "AudioHub")
+        album_art_xml = f"<upnp:albumArtURI>{html.escape(full_cover)}</upnp:albumArtURI>" if full_cover else ""
 
         didl = (
             '<DIDL-Lite xmlns="urn:schemas-upnp-org:metadata-1-0/DIDL-Lite/" '
@@ -388,6 +464,7 @@ class DlnaService:
             f'<dc:creator>{clean_artist}</dc:creator>'
             f'<upnp:artist>{clean_artist}</upnp:artist>'
             f'<upnp:album>{clean_album}</upnp:album>'
+            f'{album_art_xml}'
             '<upnp:class>object.item.audioItem.musicTrack</upnp:class>'
             f'<res protocolInfo="http-get:*:audio/mp4:DLNA.ORG_PN=AAC_ISO;DLNA.ORG_OP=01;DLNA.ORG_FLAGS=01500000000000000000000000000000">{html.escape(stream_url)}</res>'
             f'<res protocolInfo="http-get:*:audio/mpeg:DLNA.ORG_PN=MP3;DLNA.ORG_OP=01;DLNA.ORG_FLAGS=01500000000000000000000000000000">{html.escape(stream_url)}</res>'

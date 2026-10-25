@@ -106,10 +106,13 @@ async def stream_audio(
     Direct audio streaming endpoint with full HTTP 206 Range Request support.
     """
     track = db.query(Track).filter(Track.id == track_id).first()
+    from ...services.cover_resolver import sanitize_cover_url
+    source_id = track_id.replace("yt_", "").replace("dz_", "")
+    clean_cover = sanitize_cover_url(cover_url, track_id=track_id, source_id=source_id)
+
     if not track:
         # Create virtual track record from id and incoming metadata
         source_type = "youtube" if track_id.startswith("yt_") else "deezer"
-        source_id = track_id.replace("yt_", "").replace("dz_", "")
         clean_title = title.strip() if (title and title.strip() and title != "Unknown Track") else "Unknown Track"
         clean_artist = artist.strip() if (artist and artist.strip() and artist != "Unknown Artist") else "Unknown Artist"
         track = Track(
@@ -117,7 +120,7 @@ async def stream_audio(
             title=clean_title,
             artist=clean_artist,
             album=album,
-            cover_url=cover_url,
+            cover_url=clean_cover or None,
             source_type=source_type,
             source_id=source_id,
             is_cached=False
@@ -130,7 +133,8 @@ async def stream_audio(
             db.rollback()
             track = db.query(Track).filter(Track.id == track_id).first()
     else:
-        # If existing track has Unknown Track / Unknown Artist, repair it with incoming parameters!
+        # If existing track has missing metadata or cover_url, repair it with incoming parameters!
+        changed = False
         needs_repair = not track.title or track.title == "Unknown Track" or not track.artist or track.artist == "Unknown Artist"
         if needs_repair and title and title.strip() and title != "Unknown Track":
             track.title = title.strip()
@@ -138,11 +142,19 @@ async def stream_audio(
                 track.artist = artist.strip()
             if album:
                 track.album = album.strip()
-            if cover_url:
-                track.cover_url = cover_url.strip()
             if track.source_id in ["QQp0uV11d1g", "PzsCRfat_QQ"]:
                 track.source_type = "deezer" if track.id.startswith("dz_") else "youtube"
-                track.source_id = track.id.replace("dz_", "").replace("yt_", "")
+                track.source_id = source_id
+            changed = True
+        if clean_cover and (not track.cover_url or "?sqp=" in (track.cover_url or "")):
+            track.cover_url = clean_cover
+            changed = True
+        elif not track.cover_url:
+            fallback_cov = sanitize_cover_url("", track_id=track.id, source_id=track.source_id)
+            if fallback_cov:
+                track.cover_url = fallback_cov
+                changed = True
+        if changed:
             db.commit()
             db.refresh(track)
 

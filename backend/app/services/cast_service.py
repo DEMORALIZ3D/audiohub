@@ -407,7 +407,9 @@ class CastService:
             )
             if ok and self.on_track_changed_callback:
                 try:
-                    await self.on_track_changed_callback(dev_id, next_track, dev.queue_index, dev.queue)
+                    await self.on_track_changed_callback(
+                        dev_id, dev.current_track or next_track, dev.queue_index, dev.queue
+                    )
                 except Exception as e:
                     logger.warning(f"Error in on_track_changed_callback: {e}")
             return
@@ -453,7 +455,9 @@ class CastService:
             )
             if ok and self.on_track_changed_callback:
                 try:
-                    await self.on_track_changed_callback(device_id, prev_track, dev.queue_index, dev.queue)
+                    await self.on_track_changed_callback(
+                        device_id, dev.current_track or prev_track, dev.queue_index, dev.queue
+                    )
                 except Exception:
                     pass
             return ok
@@ -476,7 +480,7 @@ class CastService:
             return [d.to_dict() for d in self.devices.values()]
 
         async with self._scan_lock:
-            if not force and (now - self.last_scan_time) < 45.0 and self.devices:
+            if not force and (time.time() - self.last_scan_time) < 45.0 and self.devices:
                 return [d.to_dict() for d in self.devices.values()]
 
             limits = httpx.Limits(max_connections=120, max_keepalive_connections=20)
@@ -622,35 +626,108 @@ class CastService:
             }]
             dev.queue_index = 0
 
-        # Ensure track metadata is in SQLite before Chromecast requests /api/v1/stream/{track_id}
+        # Ensure track metadata & cover art are resolved in SQLite before Chromecast requests /api/v1/stream/{track_id}
         resolved_duration = duration_seconds
+        source_id_hint = None
         try:
             from ..database import SessionLocal
             from ..models import Track
+            from .cover_resolver import cover_resolver, sanitize_cover_url
+
             db = SessionLocal()
             try:
                 db_track = db.query(Track).filter(Track.id == track_id).first()
+                if db_track:
+                    source_id_hint = db_track.source_id
+                    if (not title or title in ("Unknown Track", "Music")) and db_track.title:
+                        title = db_track.title
+                    if (not artist or artist in ("Unknown Artist", "AudioHub")) and db_track.artist:
+                        artist = db_track.artist
+                    if not album and db_track.album:
+                        album = db_track.album
+                    if not cover_url and db_track.cover_url:
+                        cover_url = db_track.cover_url
+                    if not resolved_duration and db_track.duration_seconds:
+                        resolved_duration = int(db_track.duration_seconds)
+
+                cover_url = sanitize_cover_url(cover_url, track_id=track_id, source_id=source_id_hint)
+
+                if not cover_url:
+                    cov_res = await cover_resolver.fetch_cover(
+                        artist, title, track_id=track_id, source_id=source_id_hint
+                    )
+                    if cov_res and cov_res.get("cover_url"):
+                        cover_url = sanitize_cover_url(
+                            cov_res["cover_url"], track_id=track_id, source_id=source_id_hint
+                        )
+                        if not album and cov_res.get("album"):
+                            album = cov_res["album"]
+                        if cov_res.get("video_id") and not source_id_hint:
+                            source_id_hint = cov_res["video_id"]
+
                 if not db_track:
                     stype = "youtube" if track_id.startswith("yt_") else "deezer"
-                    sid = track_id.replace("yt_", "").replace("dz_", "")
+                    sid = source_id_hint or track_id.replace("yt_", "").replace("dz_", "")
                     db_track = Track(
                         id=track_id,
                         title=title or "Unknown Track",
                         artist=artist or "Unknown Artist",
                         album=album,
-                        cover_url=cover_url,
-                        duration_seconds=int(duration_seconds or 0),
+                        cover_url=cover_url or None,
+                        duration_seconds=int(resolved_duration or 0),
                         source_type=stype,
                         source_id=sid,
                     )
                     db.add(db_track)
                     db.commit()
-                elif db_track.duration_seconds and not resolved_duration:
-                    resolved_duration = int(db_track.duration_seconds)
+                else:
+                    changed = False
+                    if cover_url and db_track.cover_url != cover_url:
+                        db_track.cover_url = cover_url
+                        changed = True
+                    if album and not db_track.album:
+                        db_track.album = album
+                        changed = True
+                    if resolved_duration and not db_track.duration_seconds:
+                        db_track.duration_seconds = int(resolved_duration)
+                        changed = True
+                    if changed:
+                        db.commit()
             finally:
                 db.close()
         except Exception as e:
             logger.debug(f"Cast DB track ensure warning: {e}")
+
+        # Keep active queue item updated with resolved metadata & cover_url
+        if dev.queue and 0 <= dev.queue_index < len(dev.queue):
+            q_item = dev.queue[dev.queue_index]
+            if q_item.get("id") == track_id:
+                q_item["title"] = title
+                q_item["artist"] = artist
+                if album:
+                    q_item["album"] = album
+                if cover_url:
+                    q_item["cover_url"] = cover_url
+                if resolved_duration:
+                    q_item["duration_seconds"] = resolved_duration
+
+        # Set active track state IMMEDIATELY before blocking on _do_play so polling clients never see null/stale track
+        dev.current_track = {
+            "id": track_id,
+            "title": title or "Unknown Track",
+            "artist": artist or "Unknown Artist",
+            "album": album,
+            "cover_url": cover_url,
+            "duration_seconds": resolved_duration,
+        }
+        dev.is_playing = True
+        dev.is_loading = True
+        dev.manually_stopped = False
+        dev.started_at = time.time()
+        dev.base_position = float(position_seconds or 0)
+        dev.position_seconds = float(position_seconds or 0)
+        dev.duration_seconds = float(resolved_duration or 0)
+        dev.last_seen = time.time()
 
         # Build stream URL with metadata query parameters and user_id attribution
         q_params = []
@@ -660,32 +737,28 @@ class CastService:
             q_params.append(f"artist={urllib.parse.quote(artist)}")
         if album:
             q_params.append(f"album={urllib.parse.quote(album)}")
+        if cover_url:
+            q_params.append(f"cover_url={urllib.parse.quote(cover_url)}")
         if dev.user_id:
             q_params.append(f"user_id={urllib.parse.quote(dev.user_id)}")
         qs = f"?{'&'.join(q_params)}" if q_params else ""
         stream_url = f"http://{self.lan_host}:{self.lan_port}/api/v1/stream/{track_id}{qs}"
-
-        dev.is_loading = True
-        dev.manually_stopped = False
-        dev.started_at = time.time()
-        dev.base_position = float(position_seconds or 0)
-        dev.position_seconds = float(position_seconds or 0)
-        dev.duration_seconds = float(resolved_duration or 0)
 
         def _do_play():
             cast = self._sync_get_chromecast(dev)
             full_cover = cover_url
             if full_cover and full_cover.startswith("/"):
                 full_cover = f"http://{self.lan_host}:{self.lan_port}{full_cover}"
+            elif not full_cover:
+                full_cover = f"http://{self.lan_host}:{self.lan_port}/api/v1/tracks/{urllib.parse.quote(track_id)}/cover"
 
             metadata = {
                 "metadataType": 3,  # MusicTrackMediaMetadata
                 "title": title or "Unknown Track",
                 "artist": artist or "Unknown Artist",
                 "albumName": album or "AudioHub",
+                "songName": title or "Unknown Track",
             }
-            if full_cover:
-                metadata["images"] = [{"url": full_cover}]
 
             mc = cast.media_controller
             mc.play_media(
@@ -698,7 +771,10 @@ class CastService:
                 stream_type="BUFFERED",
                 metadata=metadata,
             )
-            mc.block_until_active(timeout=5.0)
+            try:
+                mc.block_until_active(timeout=5.0)
+            except Exception as block_err:
+                logger.debug(f"Cast block_until_active non-fatal warning on {dev.name}: {block_err}")
             return True
 
         try:
@@ -706,14 +782,6 @@ class CastService:
             if ok:
                 dev.is_playing = True
                 dev.started_at = time.time()
-                dev.current_track = {
-                    "id": track_id,
-                    "title": title,
-                    "artist": artist,
-                    "album": album,
-                    "cover_url": cover_url,
-                    "duration_seconds": resolved_duration,
-                }
                 dev.last_seen = time.time()
                 self._ensure_monitor_running()
                 asyncio.create_task(self._prefetch_upcoming(dev))

@@ -31,7 +31,7 @@ import type React from 'react';
 import { useState } from 'react';
 import { useConnect } from '../context/ConnectContext';
 import { usePlayer } from '../context/PlayerContext';
-import { formatTime } from '../utils/formatters';
+import { formatTime, resolveDisplayTrack } from '../utils/formatters';
 import { navigateToArtist } from '../utils/navigation';
 import { canShareTrack, getTrackShareData, shareContent } from '../utils/shareUtils';
 import { useVinylArtPreference } from '../utils/vinylSettings';
@@ -103,12 +103,17 @@ export const MobileNowPlayingModal: React.FC<MobileNowPlayingModalProps> = ({
     syncDeltaMs,
   } = useConnect();
 
-  const isRemote = isRemoteControlActive && !!activeRemoteDevice?.current_track;
-  const activeTrack = isRemote ? activeRemoteDevice.current_track! : currentTrack;
-  const activePlaying = isRemote ? !!activeRemoteDevice.is_playing : isPlaying;
-  const activeCurrentTime = isRemote ? activeRemoteDevice.position_seconds || 0 : currentTime;
+  const isRemote = isRemoteControlActive && !!activeRemoteDevice;
+  const activeTrack = isRemote
+    ? resolveDisplayTrack(activeRemoteDevice?.current_track, currentTrack)
+    : resolveDisplayTrack(currentTrack);
+  const activePlaying = isRemote ? !!activeRemoteDevice?.is_playing : isPlaying;
+  const activeCurrentTime = isRemote ? activeRemoteDevice?.position_seconds || 0 : currentTime;
   const activeDuration = isRemote
-    ? activeRemoteDevice.duration_seconds || activeRemoteDevice.current_track?.duration_seconds || 0
+    ? activeRemoteDevice?.duration_seconds ||
+      activeRemoteDevice?.current_track?.duration_seconds ||
+      activeTrack?.duration_seconds ||
+      0
     : duration;
 
   const handleTogglePlay = isRemote ? remoteTogglePlay : togglePlay;
@@ -363,6 +368,12 @@ export const MobileNowPlayingModal: React.FC<MobileNowPlayingModalProps> = ({
                             src={activeTrack.cover_url}
                             alt={activeTrack.title}
                             className="w-full h-full object-cover"
+                            onError={(e) => {
+                              const fallback = `/api/v1/tracks/${encodeURIComponent(activeTrack.id)}/cover`;
+                              if (!e.currentTarget.src.includes('/api/v1/tracks/')) {
+                                e.currentTarget.src = fallback;
+                              }
+                            }}
                           />
                         ) : (
                           <div className="w-full h-full flex items-center justify-center text-2xl bg-[#282828]">
@@ -387,6 +398,12 @@ export const MobileNowPlayingModal: React.FC<MobileNowPlayingModalProps> = ({
                     src={activeTrack.cover_url}
                     alt={activeTrack.title}
                     className="w-full h-full object-cover"
+                    onError={(e) => {
+                      const fallback = `/api/v1/tracks/${encodeURIComponent(activeTrack.id)}/cover`;
+                      if (!e.currentTarget.src.includes('/api/v1/tracks/')) {
+                        e.currentTarget.src = fallback;
+                      }
+                    }}
                   />
                 ) : (
                   <div className="w-full h-full flex items-center justify-center text-4xl">🎵</div>

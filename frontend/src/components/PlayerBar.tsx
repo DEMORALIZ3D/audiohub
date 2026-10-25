@@ -34,7 +34,7 @@ import type React from 'react';
 import { useEffect, useRef, useState } from 'react';
 import { useConnect } from '../context/ConnectContext';
 import { usePlayer } from '../context/PlayerContext';
-import { formatTime } from '../utils/formatters';
+import { formatTime, resolveDisplayTrack } from '../utils/formatters';
 import { navigateToAlbum, navigateToArtist, navigateToPlaylist } from '../utils/navigation';
 import { canShareTrack, getTrackShareData, shareContent } from '../utils/shareUtils';
 import { useVinylArtPreference } from '../utils/vinylSettings';
@@ -108,12 +108,17 @@ export const PlayerBar: React.FC = () => {
     syncDeltaMs,
   } = useConnect();
 
-  const isRemote = isRemoteControlActive && !!activeRemoteDevice?.current_track;
-  const displayTrack = isRemote ? activeRemoteDevice.current_track! : currentTrack;
-  const displayPlaying = isRemote ? !!activeRemoteDevice.is_playing : isPlaying;
-  const displayCurrentTime = isRemote ? activeRemoteDevice.position_seconds || 0 : currentTime;
+  const isRemote = isRemoteControlActive && !!activeRemoteDevice;
+  const displayTrack = isRemote
+    ? resolveDisplayTrack(activeRemoteDevice?.current_track, currentTrack)
+    : resolveDisplayTrack(currentTrack);
+  const displayPlaying = isRemote ? !!activeRemoteDevice?.is_playing : isPlaying;
+  const displayCurrentTime = isRemote ? activeRemoteDevice?.position_seconds || 0 : currentTime;
   const displayDuration = isRemote
-    ? activeRemoteDevice.duration_seconds || activeRemoteDevice.current_track?.duration_seconds || 0
+    ? activeRemoteDevice?.duration_seconds ||
+      activeRemoteDevice?.current_track?.duration_seconds ||
+      displayTrack?.duration_seconds ||
+      0
     : duration;
 
   const handleTogglePlay = isRemote ? remoteTogglePlay : togglePlay;
@@ -252,6 +257,12 @@ export const PlayerBar: React.FC = () => {
                             src={displayTrack.cover_url}
                             alt={displayTrack.title}
                             className="w-full h-full object-cover"
+                            onError={(e) => {
+                              const fallback = `/api/v1/tracks/${encodeURIComponent(displayTrack.id)}/cover`;
+                              if (!e.currentTarget.src.includes('/api/v1/tracks/')) {
+                                e.currentTarget.src = fallback;
+                              }
+                            }}
                           />
                         ) : (
                           <div className="text-[10px]">🎵</div>
@@ -273,6 +284,12 @@ export const PlayerBar: React.FC = () => {
                     src={displayTrack.cover_url}
                     alt={displayTrack.title}
                     className="w-full h-full object-cover"
+                    onError={(e) => {
+                      const fallback = `/api/v1/tracks/${encodeURIComponent(displayTrack.id)}/cover`;
+                      if (!e.currentTarget.src.includes('/api/v1/tracks/')) {
+                        e.currentTarget.src = fallback;
+                      }
+                    }}
                   />
                 ) : (
                   <div className="w-full h-full flex items-center justify-center text-spotify-gray">

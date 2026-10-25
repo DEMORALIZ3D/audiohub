@@ -17,7 +17,7 @@ import {
   DEFAULT_PALETTE,
   extractPaletteFromImageUrl,
 } from '../utils/colorExtractor';
-import { formatTime } from '../utils/formatters';
+import { formatTime, resolveDisplayTrack, resolveTrackCoverUrl } from '../utils/formatters';
 import { getNetworkInfo, type NetworkInfo } from '../utils/networkUtils';
 import { playbackLogger } from '../utils/playbackLogger';
 import { createShuffledQueue } from '../utils/shuffleUtils';
@@ -356,6 +356,7 @@ export const PlayerProvider: React.FC<{ children: React.ReactNode }> = ({ childr
         setQueue(newQueue);
         queueRef.current = newQueue;
       }
+      const foundInQueue = queueRef.current.find((t) => t.id === track.id);
       if (typeof queueIdx === 'number' && queueIdx >= 0) {
         setQueueIndex(queueIdx);
         queueIndexRef.current = queueIdx;
@@ -366,11 +367,12 @@ export const PlayerProvider: React.FC<{ children: React.ReactNode }> = ({ childr
           queueIndexRef.current = found;
         }
       }
-      setCurrentTrack(track);
-      currentTrackRef.current = track;
+      const enriched = resolveDisplayTrack(track, foundInQueue || currentTrackRef.current) || track;
+      setCurrentTrack(enriched);
+      currentTrackRef.current = enriched;
       setCurrentTime(0);
       currentTimeRef.current = 0;
-      setDuration(track.duration_seconds || 0);
+      setDuration(enriched.duration_seconds || 0);
     },
     [],
   );
@@ -2015,11 +2017,32 @@ export const PlayerProvider: React.FC<{ children: React.ReactNode }> = ({ childr
     }
 
     const isLiked = checkTrackLiked(track);
-    const playingTrack = { ...track, is_liked: isLiked };
+    const resolvedCover = resolveTrackCoverUrl(track);
+    const playingTrack = {
+      ...track,
+      cover_url: resolvedCover || track.cover_url,
+      is_liked: isLiked,
+    };
     setCurrentTrack(playingTrack);
     currentTrackRef.current = playingTrack;
     setCurrentTime(0);
     setDuration(track.duration_seconds || 0);
+
+    // Ensure metadata on backend even when casting or intercepting
+    fetch('/api/v1/tracks/ensure', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        id: playingTrack.id,
+        title: playingTrack.title,
+        artist: playingTrack.artist,
+        album: playingTrack.album,
+        duration_seconds: playingTrack.duration_seconds,
+        cover_url: playingTrack.cover_url,
+        source_type: playingTrack.source_type,
+        source_id: playingTrack.source_id,
+      }),
+    }).catch(() => {});
 
     if (playInterceptorRef.current) {
       if (deckARef.current) deckARef.current.pause();
@@ -2027,7 +2050,7 @@ export const PlayerProvider: React.FC<{ children: React.ReactNode }> = ({ childr
       setIsPlaying(false);
       isPlayingRef.current = false;
       savePlaybackSession(true);
-      const handled = playInterceptorRef.current(track, queueRef.current, context);
+      const handled = playInterceptorRef.current(playingTrack, queueRef.current, context);
       if (handled) return;
     }
 

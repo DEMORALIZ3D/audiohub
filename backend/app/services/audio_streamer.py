@@ -362,19 +362,29 @@ class AudioStreamerService:
                     matched_thumbnail = best["thumbnails"][-1].get("url")
 
             # Update missing cover art or duration if matched
+            from .cover_resolver import cover_resolver, sanitize_cover_url
             if yt_matched_id:
-                if matched_thumbnail and not track.cover_url:
-                    track.cover_url = matched_thumbnail
+                clean_matched_thumb = sanitize_cover_url(
+                    matched_thumbnail, track_id=track.id, source_id=yt_matched_id
+                )
+                if clean_matched_thumb and (not track.cover_url or "?sqp=" in (track.cover_url or "")):
+                    track.cover_url = clean_matched_thumb
                 if matched_duration and (not track.duration_seconds or track.duration_seconds == 180):
                     track.duration_seconds = matched_duration
 
-            # If cover art still missing, fetch high-res cover from Deezer/iTunes
+            # If cover art still missing, fetch high-res cover from Deezer/iTunes/YouTube
             if not track.cover_url:
                 try:
-                    from .cover_resolver import cover_resolver
-                    cov = await cover_resolver.fetch_cover(clean_artist, clean_title)
+                    cov = await cover_resolver.fetch_cover(
+                        clean_artist,
+                        clean_title,
+                        track_id=track.id,
+                        source_id=yt_matched_id or track.source_id,
+                    )
                     if cov and cov.get("cover_url"):
-                        track.cover_url = cov["cover_url"]
+                        track.cover_url = sanitize_cover_url(
+                            cov["cover_url"], track_id=track.id, source_id=yt_matched_id or track.source_id
+                        )
                         if cov.get("album") and (not track.album or track.album in ["Liked Songs", "Single"]):
                             track.album = cov["album"]
                 except Exception:

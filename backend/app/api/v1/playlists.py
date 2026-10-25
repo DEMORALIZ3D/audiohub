@@ -419,6 +419,7 @@ async def get_playlist_details(
             ).all()
         }
 
+    from ...services.cover_resolver import sanitize_cover_url
     tracks = []
     for pt, t in tracks_entries:
         tracks.append({
@@ -427,7 +428,7 @@ async def get_playlist_details(
             "artist": t.artist,
             "album": t.album,
             "duration_seconds": t.duration_seconds,
-            "cover_url": t.cover_url,
+            "cover_url": sanitize_cover_url(t.cover_url, track_id=t.id, source_id=t.source_id) or t.cover_url,
             "is_cached": t.is_cached,
             "is_liked": t.id in liked_ids,
             "position": pt.position,
@@ -806,6 +807,8 @@ class ImportedTrackItem(BaseModel):
     artist: Optional[str] = "Unknown Artist"
     album: Optional[str] = ""
     duration_seconds: Optional[int] = 180
+    cover_url: Optional[str] = ""
+    video_id: Optional[str] = ""
 
 class PlaylistImportPreviewReq(BaseModel):
     url: Optional[str] = None
@@ -918,12 +921,17 @@ async def extract_import_tracks(url: Optional[str] = None, text_data: Optional[s
                     t_title = t.get("title")
                     artists = t.get("artists", [])
                     t_artist = ", ".join([a["name"] for a in artists if "name" in a]) or "YouTube Artist"
+                    t_vid = t.get("videoId") or ""
+                    t_thumbs = t.get("thumbnails") or []
+                    t_cover = f"https://i.ytimg.com/vi/{t_vid}/hqdefault.jpg" if t_vid else (t_thumbs[-1].get("url", "") if t_thumbs else "")
                     if t_title:
                         raw_tracks.append({
                             "title": t_title,
                             "artist": t_artist,
                             "album": playlist_name,
-                            "duration_seconds": t.get("duration_seconds", 180)
+                            "duration_seconds": t.get("duration_seconds", 180),
+                            "cover_url": t_cover,
+                            "video_id": t_vid,
                         })
             except HTTPException:
                 raise
@@ -1015,7 +1023,9 @@ async def import_playlist(
                 "title": t.title.strip(),
                 "artist": (t.artist or "Unknown Artist").strip(),
                 "album": (t.album or "").strip(),
-                "duration_seconds": t.duration_seconds or 180
+                "duration_seconds": t.duration_seconds or 180,
+                "cover_url": (t.cover_url or "").strip(),
+                "video_id": (t.video_id or "").strip(),
             })
     else:
         parsed_name, parsed_desc, parsed_cover, parsed_tracks = await extract_import_tracks(data.url, data.text_data)
@@ -1053,8 +1063,9 @@ async def import_playlist(
                     artist=clean_artist,
                     album=t.get("album") or "Liked Songs",
                     duration_seconds=t.get("duration_seconds", 180),
+                    cover_url=t.get("cover_url") or cover_url or None,
                     source_type="import",
-                    source_id=track_uuid.replace("dz_", ""),
+                    source_id=t.get("video_id") or track_uuid.replace("dz_", ""),
                     is_cached=False
                 )
                 db.add(track)
@@ -1116,9 +1127,9 @@ async def import_playlist(
                     artist=clean_artist,
                     album=t.get("album") or existing_pl.name,
                     duration_seconds=t.get("duration_seconds", 180),
-                    cover_url=cover_url or None,
+                    cover_url=t.get("cover_url") or cover_url or None,
                     source_type="import",
-                    source_id=track_uuid.replace("dz_", ""),
+                    source_id=t.get("video_id") or track_uuid.replace("dz_", ""),
                     is_cached=False
                 )
                 db.add(track)
@@ -1175,9 +1186,9 @@ async def import_playlist(
                 artist=clean_artist,
                 album=playlist_name,
                 duration_seconds=t.get("duration_seconds", 180),
-                cover_url=cover_url or None,
+                cover_url=t.get("cover_url") or cover_url or None,
                 source_type="import",
-                source_id=track_uuid.replace("dz_", ""),
+                source_id=t.get("video_id") or track_uuid.replace("dz_", ""),
                 is_cached=False
             )
             db.add(track)

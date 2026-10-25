@@ -84,3 +84,121 @@ export function formatCompactNumber(num: number | null | undefined): string {
   }
   return num.toString();
 }
+
+/**
+ * Normalizes and resolves a guaranteed album art URL for a track.
+ * - Strips expiring '?sqp=...' query params from YouTube i.ytimg.com thumbnails
+ * - Upgrades low-res w60/w120 googleusercontent thumbnails to w544-h544
+ * - Synthesizes direct YouTube thumbnail if track ID starts with 'yt_'
+ * - Falls back to the backend '/api/v1/tracks/{id}/cover' on-demand resolver
+ */
+export function resolveTrackCoverUrl(
+  track?: {
+    id?: string;
+    cover_url?: string | null;
+    title?: string;
+    artist?: string;
+    source_id?: string;
+  } | null,
+  fallbackTrack?: {
+    id?: string;
+    cover_url?: string | null;
+    source_id?: string;
+  } | null,
+): string {
+  if (!track && !fallbackTrack) return '';
+
+  const sameTrack = !track?.id || !fallbackTrack?.id || track.id === fallbackTrack.id;
+  let rawUrl =
+    (track?.cover_url && track.cover_url.trim()) ||
+    (sameTrack && fallbackTrack?.cover_url ? fallbackTrack.cover_url.trim() : '') ||
+    '';
+
+  if (rawUrl) {
+    if (rawUrl.includes('i.ytimg.com/vi/') && rawUrl.includes('?')) {
+      rawUrl = rawUrl.split('?')[0];
+    } else if (rawUrl.includes('googleusercontent.com/')) {
+      rawUrl = rawUrl.replace(/=w\d+-h\d+([^&\s]*)/, '=w544-h544$1');
+    }
+    return rawUrl;
+  }
+
+  const tid = track?.id || (sameTrack ? fallbackTrack?.id : '') || '';
+  const sid = track?.source_id || (sameTrack ? fallbackTrack?.source_id : '') || '';
+
+  if (tid.startsWith('yt_') && tid.length > 3) {
+    return `https://i.ytimg.com/vi/${tid.slice(3)}/hqdefault.jpg`;
+  }
+  if (
+    sid &&
+    sid.length === 11 &&
+    !/^\d+$/.test(sid) &&
+    sid !== 'QQp0uV11d1g' &&
+    sid !== 'PzsCRfat_QQ'
+  ) {
+    return `https://i.ytimg.com/vi/${sid}/hqdefault.jpg`;
+  }
+  if (tid) {
+    const params = new URLSearchParams();
+    if (track?.title) params.set('title', track.title);
+    if (track?.artist) params.set('artist', track.artist);
+    const qs = params.toString();
+    return `/api/v1/tracks/${encodeURIComponent(tid)}/cover${qs ? `?${qs}` : ''}`;
+  }
+
+  return '';
+}
+
+/**
+ * Merges a remote device track with the local PlayerContext track so that
+ * title, artist, album, duration, and cover_url are always complete when casting.
+ */
+export function resolveDisplayTrack<
+  T extends {
+    id?: string;
+    title?: string;
+    artist?: string;
+    album?: string;
+    cover_url?: string | null;
+    duration_seconds?: number;
+    source_id?: string;
+  },
+>(remoteTrack?: T | null, localTrack?: T | null): T | null {
+  const base = remoteTrack || localTrack;
+  if (!base) return null;
+
+  const isSame = !remoteTrack || !localTrack || !remoteTrack.id || remoteTrack.id === localTrack.id;
+
+  const title =
+    (remoteTrack?.title && remoteTrack.title !== 'Unknown Track' && remoteTrack.title !== 'Music'
+      ? remoteTrack.title
+      : isSame && localTrack?.title
+        ? localTrack.title
+        : remoteTrack?.title || localTrack?.title) || 'Unknown Track';
+
+  const artist =
+    (remoteTrack?.artist &&
+    remoteTrack.artist !== 'Unknown Artist' &&
+    remoteTrack.artist !== 'AudioHub'
+      ? remoteTrack.artist
+      : isSame && localTrack?.artist
+        ? localTrack.artist
+        : remoteTrack?.artist || localTrack?.artist) || 'Unknown Artist';
+
+  const album = remoteTrack?.album || (isSame ? localTrack?.album : undefined) || '';
+
+  const duration_seconds =
+    remoteTrack?.duration_seconds || (isSame ? localTrack?.duration_seconds : 0) || 0;
+
+  const merged: T = {
+    ...(isSame && localTrack ? localTrack : ({} as T)),
+    ...base,
+    title,
+    artist,
+    album,
+    duration_seconds,
+  };
+
+  merged.cover_url = resolveTrackCoverUrl(merged, isSame ? localTrack : null);
+  return merged;
+}
