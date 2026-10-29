@@ -146,12 +146,12 @@ export const AlbumView: React.FC<AlbumViewProps> = ({ albumId, onSelectArtist })
   return (
     <div className="flex-1 overflow-y-auto bg-gradient-to-b from-[#3a2f2f] via-[#121212] to-[#121212] text-white flex flex-col pb-44">
       {/* Navigation Breadcrumbs */}
-      <div className="pt-2 px-1">
+      <div className="pt-[max(env(safe-area-inset-top,0px),0.75rem)] md:pt-2 px-1">
         <Breadcrumbs
           items={[
             { label: 'Dashboard', tab: 'home' },
             { label: 'Your Library', tab: 'library' },
-            ...(album.artist
+            ...(album.artist && album.artist.toLowerCase() !== album.title.toLowerCase()
               ? [{ label: album.artist, tab: 'artist' as const, id: album.artist_id }]
               : []),
             { label: album.title },

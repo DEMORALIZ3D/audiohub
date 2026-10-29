@@ -1,4 +1,4 @@
-System.register(["./index-legacy-LCQyV5kH.js","./vendor-icons-legacy-CBe_GkNT.js","./VisualizerModal-legacy-Ch3_x-6R.js","./vendor-react-legacy-Cy2DbJrY.js"],function(t,e){"use strict";var n,i,r,a;return{setters:[t=>{n=t.a,i=t.j},t=>{r=t.r},t=>{a=t.W},null],execute:function(){
+System.register(["./index-legacy-ClTM9NVE.js","./vendor-icons-legacy-CBe_GkNT.js","./VisualizerModal-legacy-C5uuwJqc.js","./vendor-react-legacy-Cy2DbJrY.js"],function(t,e){"use strict";var n,i,r,a;return{setters:[t=>{n=t.a,i=t.j},t=>{r=t.r},t=>{a=t.W},null],execute:function(){
 /**
 			 * @license
 			 * Copyright 2010-2026 Three.js Authors

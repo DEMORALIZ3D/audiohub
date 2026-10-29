@@ -103,6 +103,7 @@ export interface ArtistDetail {
   fan_count?: number;
   top_tracks: Track[];
   albums: AlbumSummary[];
+  singles?: AlbumSummary[];
   related_artists: ArtistSummary[];
   is_followed?: boolean;
 }

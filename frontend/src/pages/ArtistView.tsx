@@ -10,7 +10,7 @@ import {
   Users,
 } from 'lucide-react';
 import type React from 'react';
-import { useEffect, useState } from 'react';
+import { useEffect, useMemo, useState } from 'react';
 import { AlbumContextMenu } from '../components/AlbumContextMenu';
 import { Breadcrumbs } from '../components/Breadcrumbs';
 import { ArtistViewSkeleton } from '../components/SkeletonLoaders';
@@ -35,6 +35,15 @@ export const ArtistView: React.FC<ArtistViewProps> = ({
   const [loading, setLoading] = useState(true);
   const [followLoading, setFollowLoading] = useState(false);
   const [shareCopied, setShareCopied] = useState(false);
+  const [discographyTab, setDiscographyTab] = useState<'albums' | 'singles' | 'all'>('albums');
+
+  const displayedReleases = useMemo(() => {
+    if (!artist) return [];
+    if (discographyTab === 'albums') return artist.albums || [];
+    if (discographyTab === 'singles') return artist.singles || [];
+    return [...(artist.albums || []), ...(artist.singles || [])];
+  }, [discographyTab, artist]);
+
   const [activeAlbumMenu, setActiveAlbumMenu] = useState<{
     album: any;
     pos: { x: number; y: number };
@@ -105,7 +114,7 @@ export const ArtistView: React.FC<ArtistViewProps> = ({
   return (
     <div className="flex-1 overflow-y-auto bg-gradient-to-b from-[#2a3a4a] via-[#121212] to-[#121212] text-white flex flex-col pb-44">
       {/* Navigation Breadcrumbs */}
-      <div className="pt-2 px-1">
+      <div className="pt-[max(env(safe-area-inset-top,0px),0.75rem)] md:pt-2 px-1">
         <Breadcrumbs
           items={[
             { label: 'Dashboard', tab: 'home' },
@@ -209,15 +218,53 @@ export const ArtistView: React.FC<ArtistViewProps> = ({
       </div>
 
       {/* Discography / Albums Section */}
-      {artist.albums && artist.albums.length > 0 && (
+      {((artist.albums && artist.albums.length > 0) || (artist.singles && artist.singles.length > 0)) && (
         <div className="px-4 md:px-10 mb-10">
-          <h2 className="text-2xl font-bold tracking-tight mb-4 flex items-center gap-2">
-            <Disc className="w-6 h-6 text-spotify-green" />
-            <span>Discography</span>
-          </h2>
+          <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3 mb-4">
+            <h2 className="text-2xl font-bold tracking-tight flex items-center gap-2">
+              <Disc className="w-6 h-6 text-spotify-green" />
+              <span>Discography</span>
+            </h2>
+
+            {/* Release Type Filter Chips */}
+            {artist.singles && artist.singles.length > 0 && artist.albums && artist.albums.length > 0 && (
+              <div className="flex items-center gap-2 overflow-x-auto no-scrollbar py-1">
+                <button
+                  onClick={() => setDiscographyTab('albums')}
+                  className={`px-3 py-1.5 rounded-full text-xs font-bold transition-all whitespace-nowrap ${
+                    discographyTab === 'albums'
+                      ? 'bg-white text-black shadow-md'
+                      : 'bg-white/10 hover:bg-white/20 text-spotify-gray hover:text-white'
+                  }`}
+                >
+                  Albums ({artist.albums.length})
+                </button>
+                <button
+                  onClick={() => setDiscographyTab('singles')}
+                  className={`px-3 py-1.5 rounded-full text-xs font-bold transition-all whitespace-nowrap ${
+                    discographyTab === 'singles'
+                      ? 'bg-white text-black shadow-md'
+                      : 'bg-white/10 hover:bg-white/20 text-spotify-gray hover:text-white'
+                  }`}
+                >
+                  Singles &amp; EPs ({artist.singles.length})
+                </button>
+                <button
+                  onClick={() => setDiscographyTab('all')}
+                  className={`px-3 py-1.5 rounded-full text-xs font-bold transition-all whitespace-nowrap ${
+                    discographyTab === 'all'
+                      ? 'bg-white text-black shadow-md'
+                      : 'bg-white/10 hover:bg-white/20 text-spotify-gray hover:text-white'
+                  }`}
+                >
+                  All Releases
+                </button>
+              </div>
+            )}
+          </div>
 
           <div className="grid grid-cols-2 sm:grid-cols-3 md:grid-cols-4 lg:grid-cols-5 xl:grid-cols-6 gap-4">
-            {artist.albums.map((alb) => (
+            {displayedReleases.map((alb) => (
               <div
                 key={alb.id}
                 onClick={() => onSelectAlbum(alb.id)}

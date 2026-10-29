@@ -348,7 +348,7 @@ class MetadataService:
             client = get_http_client()
             info_task = client.get(f"https://api.deezer.com/artist/{clean_id}")
             top_task = client.get(f"https://api.deezer.com/artist/{clean_id}/top?limit=10")
-            albums_task = client.get(f"https://api.deezer.com/artist/{clean_id}/albums?limit=50")
+            albums_task = client.get(f"https://api.deezer.com/artist/{clean_id}/albums?limit=100")
             rel_task = client.get(f"https://api.deezer.com/artist/{clean_id}/related?limit=8")
 
             resps = await asyncio.gather(info_task, top_task, albums_task, rel_task, return_exceptions=True)
@@ -357,7 +357,8 @@ class MetadataService:
             # 1. Base Artist Info
             if not isinstance(info_resp, Exception) and info_resp.status_code == 200:
                 info = info_resp.json()
-                data["name"] = info.get("name", "Unknown Artist")
+                raw_name = info.get("name", "Unknown Artist")
+                data["name"] = raw_name.replace("JA-Z", "JAY-Z").replace("JAŸ-Z", "JAY-Z")
                 data["picture_url"] = info.get("picture_xl") or info.get("picture_big") or info.get("picture_medium", "")
                 data["fan_count"] = info.get("nb_fan", 0)
 
@@ -375,27 +376,60 @@ class MetadataService:
                         "source_id": str(t["id"])
                     })
 
-            # 3. Discography / Albums
+            # 3. Discography / Albums & Singles
+            data["singles"] = []
             if not isinstance(album_resp, Exception) and album_resp.status_code == 200:
-                for alb in album_resp.json().get("data", []):
-                    data["albums"].append({
+                raw_albums = album_resp.json().get("data", [])
+                import re
+
+                def _normalize_title(t: str) -> str:
+                    # Strip (Deluxe), [Explicit], - Remastered, etc. for deduplicating repeated releases
+                    t = re.sub(r'\(.*?\)', '', t)
+                    t = re.sub(r'\[.*?\]', '', t)
+                    t = re.sub(r'-.*', '', t)
+                    return t.strip().lower()
+
+                # Deduplicate albums (keep deluxe / higher track count / newer release)
+                seen_albums = {}
+                seen_singles = {}
+
+                for alb in raw_albums:
+                    rec_type = alb.get("record_type", "album")
+                    title = alb.get("title", "")
+                    norm = _normalize_title(title) or title.strip().lower()
+                    nb_tracks = alb.get("nb_tracks", 0)
+
+                    item = {
                         "id": f"dz_album_{alb['id']}",
                         "album_id": str(alb["id"]),
-                        "title": alb.get("title", ""),
+                        "title": title,
                         "artist": data["name"],
                         "cover_url": alb.get("cover_xl") or alb.get("cover_big") or alb.get("cover_medium", ""),
                         "release_date": alb.get("release_date", ""),
-                        "track_count": alb.get("nb_tracks", 0),
-                        "record_type": alb.get("record_type", "album")
-                    })
+                        "track_count": nb_tracks,
+                        "record_type": rec_type
+                    }
+
+                    if rec_type == "album":
+                        existing = seen_albums.get(norm)
+                        if not existing or nb_tracks > existing.get("track_count", 0):
+                            seen_albums[norm] = item
+                    else:
+                        existing = seen_singles.get(norm)
+                        if not existing or nb_tracks > existing.get("track_count", 0):
+                            seen_singles[norm] = item
+
+                data["albums"] = list(seen_albums.values())
+                data["singles"] = list(seen_singles.values())
 
             # 4. Related Artists
             if not isinstance(rel_resp, Exception) and rel_resp.status_code == 200:
                 for rel in rel_resp.json().get("data", []):
+                    rel_name = rel.get("name", "").replace("JA-Z", "JAY-Z").replace("JAŸ-Z", "JAY-Z")
                     data["related_artists"].append({
                         "id": f"dz_artist_{rel['id']}",
                         "artist_id": str(rel["id"]),
-                        "name": rel.get("name", ""),
+                        "name": rel_name,
                         "picture_url": rel.get("picture_xl") or rel.get("picture_big") or rel.get("picture_medium", ""),
                         "fan_count": rel.get("nb_fan", 0)
                     })
@@ -434,17 +468,43 @@ class MetadataService:
             if resp.status_code == 200:
                 alb = resp.json()
                 data["title"] = alb.get("title", "")
-                data["artist"] = alb.get("artist", {}).get("name", "")
+
+                raw_primary_artist = alb.get("artist", {}).get("name", "")
+                primary_artist = raw_primary_artist.replace("JA-Z", "JAY-Z").replace("JAŸ-Z", "JAY-Z")
                 data["artist_id"] = f"dz_artist_{alb.get('artist', {}).get('id', '')}"
                 data["cover_url"] = alb.get("cover_xl") or alb.get("cover_big") or alb.get("cover_medium", "")
                 data["release_date"] = alb.get("release_date", "")
 
+                # Resolve collaborative album artists (e.g. JAY-Z & Kanye West, Kanye West & Kid Cudi, etc.)
+                contribs = alb.get("contributors", [])
+                main_contribs = []
+                for c in contribs:
+                    if c.get("role") == "Main":
+                        c_name = c.get("name", "").replace("JA-Z", "JAY-Z").replace("JAŸ-Z", "JAY-Z")
+                        # Exclude group aliases if sub-artists are present (e.g. ¥$ -> Kanye West & Ty Dolla $ign)
+                        if c_name and c_name not in main_contribs and c_name not in ("¥$",):
+                            main_contribs.append(c_name)
+
+                if len(main_contribs) > 1:
+                    data["artist"] = " & ".join(main_contribs)
+                elif primary_artist:
+                    data["artist"] = primary_artist
+                else:
+                    data["artist"] = "Unknown Artist"
+
                 tracks_data = alb.get("tracks", {}).get("data", [])
                 for idx, t in enumerate(tracks_data):
+                    t_artist = t.get("artist", {}).get("name", "")
+                    if t_artist:
+                        t_artist = t_artist.replace("JA-Z", "JAY-Z").replace("JAŸ-Z", "JAY-Z")
+                    # If this is a joint/collaborative album and the track artist is just the single primary parent or missing, use the full collaborative artist
+                    if len(main_contribs) > 1 and (not t_artist or t_artist == primary_artist or t_artist in ("¥$", "KIDS SEE GHOSTS")):
+                        t_artist = data["artist"]
+
                     data["tracks"].append({
                         "id": f"dz_{t['id']}",
                         "title": t.get("title", ""),
-                        "artist": t.get("artist", {}).get("name") or data["artist"],
+                        "artist": t_artist or data["artist"],
                         "album": data["title"],
                         "duration_seconds": t.get("duration", 0),
                         "cover_url": data["cover_url"],

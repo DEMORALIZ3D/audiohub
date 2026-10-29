@@ -1,4 +1,4 @@
-import { ArrowLeft, ChevronRight, Compass, Home } from 'lucide-react';
+import { ArrowLeft, ChevronRight, Home } from 'lucide-react';
 import type React from 'react';
 import type { TabType } from '../types';
 
@@ -54,10 +54,16 @@ export const Breadcrumbs: React.FC<BreadcrumbsProps> = ({
     }
   };
 
+  // Deduplicate consecutive identical crumbs (e.g. Artist "KIDS SEE GHOSTS" -> Album "KIDS SEE GHOSTS")
+  const filteredItems = items.filter((item, idx) => {
+    if (idx === 0) return true;
+    return item.label.trim().toLowerCase() !== items[idx - 1].label.trim().toLowerCase();
+  });
+
   return (
     <nav
       aria-label="Breadcrumb"
-      className={`flex items-center gap-2 text-xs md:text-sm select-none py-2 px-4 md:px-8 overflow-x-auto no-scrollbar ${className}`}
+      className={`flex items-center gap-2 text-xs md:text-sm select-none py-1.5 px-3 sm:px-6 overflow-x-auto no-scrollbar flex-nowrap ${className}`}
     >
       {/* Back Button */}
       <button
@@ -72,18 +78,25 @@ export const Breadcrumbs: React.FC<BreadcrumbsProps> = ({
 
       <div className="h-4 w-[1px] bg-white/10 mx-1 flex-shrink-0" />
 
-      {/* Crumb trail */}
-      <ol className="flex items-center gap-1.5 text-spotify-gray flex-wrap min-w-0">
-        {items.map((item, idx) => {
-          const isLast = idx === items.length - 1;
+      {/* Crumb trail: strict single-line, never wraps onto second line */}
+      <ol className="flex items-center gap-1.5 text-spotify-gray flex-nowrap whitespace-nowrap min-w-0 overflow-x-auto no-scrollbar">
+        {filteredItems.map((item, idx) => {
+          const isLast = idx === filteredItems.length - 1;
           const isFirst = idx === 0;
+          // On mobile phones, if the trail has 3 or more crumbs, hide root crumb (e.g. Dashboard) to keep top UI compact and un-squashed
+          const hideOnMobile = filteredItems.length >= 3 && idx === 0;
 
           return (
-            <li key={idx} className="flex items-center gap-1.5 min-w-0">
+            <li
+              key={idx}
+              className={`items-center gap-1.5 min-w-0 flex-shrink-0 ${
+                hideOnMobile ? 'hidden sm:inline-flex' : 'inline-flex'
+              }`}
+            >
               {idx > 0 && <ChevronRight className="w-3.5 h-3.5 text-white/30 flex-shrink-0" />}
               {isLast ? (
                 <span
-                  className="font-bold text-white truncate max-w-[160px] sm:max-w-[280px] md:max-w-[420px]"
+                  className="font-bold text-white truncate max-w-[170px] sm:max-w-[280px] md:max-w-[420px]"
                   title={item.label}
                 >
                   {item.label}
@@ -91,7 +104,7 @@ export const Breadcrumbs: React.FC<BreadcrumbsProps> = ({
               ) : (
                 <button
                   onClick={() => handleItemClick(item)}
-                  className="flex items-center gap-1 hover:text-white hover:underline transition-colors truncate max-w-[140px] sm:max-w-[200px]"
+                  className="flex items-center gap-1 hover:text-white hover:underline transition-colors truncate max-w-[130px] sm:max-w-[200px]"
                 >
                   {isFirst && <Home className="w-3 h-3 text-spotify-green flex-shrink-0" />}
                   <span className="truncate">{item.label}</span>
