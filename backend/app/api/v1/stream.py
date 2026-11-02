@@ -2,7 +2,7 @@ import os
 import json
 import asyncio
 import logging
-from typing import Optional, List
+from typing import Optional, List, Dict, Any
 from fastapi import APIRouter, Depends, Request, Response, HTTPException, Header, Query
 from pydantic import BaseModel
 from sqlalchemy.orm import Session
@@ -16,7 +16,8 @@ logger = logging.getLogger(__name__)
 router = APIRouter()
 
 class PrefetchReq(BaseModel):
-    track_ids: List[str]
+    track_ids: Optional[List[str]] = None
+    tracks: Optional[List[Dict[str, Any]]] = None
 
 @router.post("/prefetch")
 async def prefetch_queue_tracks(
@@ -24,12 +25,40 @@ async def prefetch_queue_tracks(
     db: Session = Depends(get_db)
 ):
     """
-    Preemptively resolve audio stream URLs in the background for upcoming tracks in queue.
-    Enables instant (0ms delay) song switching.
+    Preemptively ensure metadata and resolve audio stream URLs in the background for upcoming tracks in queue.
+    Enables instant (0ms delay) song switching and proactive disk caching.
     """
-    if data.track_ids:
-        asyncio.create_task(audio_streamer.prefetch_tracks(data.track_ids[:4], SessionLocal))
-    return {"status": "prefetching", "count": len(data.track_ids[:4])}
+    if data.tracks:
+        for t_data in data.tracks:
+            tid = t_data.get("id")
+            if not tid:
+                continue
+            existing = db.query(Track).filter(Track.id == tid).first()
+            if not existing:
+                clean_source_id = t_data.get("source_id") or tid.replace("yt_", "").replace("dz_", "")
+                from ...services.cover_resolver import sanitize_cover_url
+                clean_cover = sanitize_cover_url(t_data.get("cover_url"), track_id=tid, source_id=clean_source_id)
+                new_track = Track(
+                    id=tid,
+                    title=t_data.get("title") or "Unknown Track",
+                    artist=t_data.get("artist") or "Unknown Artist",
+                    album=t_data.get("album"),
+                    duration_seconds=t_data.get("duration_seconds", 0),
+                    cover_url=clean_cover or None,
+                    source_type=t_data.get("source_type", "youtube"),
+                    source_id=clean_source_id,
+                    is_cached=False
+                )
+                try:
+                    db.add(new_track)
+                    db.commit()
+                except Exception:
+                    db.rollback()
+
+    ids = [t["id"] for t in data.tracks if t.get("id")] if data.tracks else (data.track_ids or [])
+    if ids:
+        asyncio.create_task(audio_streamer.prefetch_tracks(ids[:3], SessionLocal))
+    return {"status": "prefetching", "count": len(ids[:3]) if ids else 0}
 
 @router.get("/{track_id}/info")
 async def get_track_audio_info(

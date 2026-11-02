@@ -277,6 +277,13 @@ export const PlayerProvider: React.FC<{ children: React.ReactNode }> = ({ childr
     } catch {}
   };
 
+  const isBufferingRef = useRef<boolean>(false);
+  isBufferingRef.current = isBuffering;
+  const isRetryingRef = useRef<boolean>(false);
+  const retryTimerRef = useRef<any>(null);
+  const maxPlaybackRetries = 5;
+  const retryBackoffDelays = [1500, 3000, 6000, 10000, 15000];
+
   const deckARef = useRef<HTMLAudioElement | null>(null);
   const deckBRef = useRef<HTMLAudioElement | null>(null);
   const activeDeckRef = useRef<'A' | 'B'>('A');
@@ -1277,9 +1284,26 @@ export const PlayerProvider: React.FC<{ children: React.ReactNode }> = ({ childr
         }
         if (err?.name === 'NotAllowedError') {
           console.warn('Playback blocked by browser autoplay policy:', err);
-          setIsPlaying(false);
-          isPlayingRef.current = false;
           setIsBuffering(false);
+          isBufferingRef.current = false;
+          // In mobile browsers (or when screen is locked in a car), background play may require a touch gesture.
+          // Never destroy playback intent or queue state; prompt with tap-to-resume and listen for touch.
+          window.dispatchEvent(
+            new CustomEvent('audiohub:stream-hiccup', {
+              detail: {
+                message: `Tap anywhere to resume "${track.title}"`,
+                time: deck.currentTime || currentTimeRef.current || 0,
+              },
+            }),
+          );
+          const unlock = () => {
+            resumeAudioContextIfNeeded();
+            deck.play().catch(() => {});
+            window.removeEventListener('click', unlock);
+            window.removeEventListener('touchstart', unlock);
+          };
+          window.addEventListener('click', unlock, { once: true });
+          window.addEventListener('touchstart', unlock, { once: true });
           return;
         }
         console.warn(`Playback start warning for "${track.title}":`, err);
@@ -1329,6 +1353,8 @@ export const PlayerProvider: React.FC<{ children: React.ReactNode }> = ({ childr
     setDuration(nextTrack.duration_seconds || 0);
     durationRef.current = nextTrack.duration_seconds || 0;
     setIsBuffering(true);
+    isBufferingRef.current = true;
+    isRetryingRef.current = false;
     setAudioError(null);
     setIsPlaying(true);
     isPlayingRef.current = true;
@@ -1540,14 +1566,27 @@ export const PlayerProvider: React.FC<{ children: React.ReactNode }> = ({ childr
       });
 
       deck.addEventListener('loadstart', () => {
-        if (activeDeckRef.current === deckId) setIsBuffering(true);
+        if (activeDeckRef.current === deckId) {
+          setIsBuffering(true);
+          isBufferingRef.current = true;
+        }
       });
       deck.addEventListener('waiting', () => {
-        if (activeDeckRef.current === deckId) setIsBuffering(true);
+        if (activeDeckRef.current === deckId) {
+          setIsBuffering(true);
+          isBufferingRef.current = true;
+        }
+      });
+      deck.addEventListener('stalled', () => {
+        if (activeDeckRef.current === deckId) {
+          setIsBuffering(true);
+          isBufferingRef.current = true;
+        }
       });
       deck.addEventListener('canplay', () => {
         if (activeDeckRef.current === deckId) {
           setIsBuffering(false);
+          isBufferingRef.current = false;
           if (isPlayingRef.current && deck.paused && !deck.ended) {
             safePlayDeck(deck, currentTrackRef.current || ({ title: 'Track' } as Track));
           }
@@ -1556,11 +1595,20 @@ export const PlayerProvider: React.FC<{ children: React.ReactNode }> = ({ childr
       deck.addEventListener('playing', () => {
         if (activeDeckRef.current === deckId) {
           isTransitioningRef.current = false;
+          isRetryingRef.current = false;
+          if (retryTimerRef.current) {
+            clearTimeout(retryTimerRef.current);
+            retryTimerRef.current = null;
+          }
           setIsBuffering(false);
+          isBufferingRef.current = false;
           setAudioError(null);
           retryCountRef.current = 0;
           resumeAudioContextIfNeeded();
           window.dispatchEvent(new CustomEvent('audiohub:playback-healthy'));
+          if ('mediaSession' in navigator) {
+            navigator.mediaSession.playbackState = 'playing';
+          }
         }
       });
       deck.addEventListener('timeupdate', () => {
@@ -1578,7 +1626,6 @@ export const PlayerProvider: React.FC<{ children: React.ReactNode }> = ({ childr
       deck.addEventListener('error', (e) => {
         if (activeDeckRef.current === deckId) {
           isTransitioningRef.current = false;
-          setIsBuffering(false);
           const mediaError = deck.error;
           // Ignore MEDIA_ERR_ABORTED (code 1) - browser stopped loading previous track or user skipped
           if (mediaError && mediaError.code === 1) {
@@ -1593,15 +1640,17 @@ export const PlayerProvider: React.FC<{ children: React.ReactNode }> = ({ childr
           playbackLogger.log(
             'warn',
             'stream',
-            `Stream interrupted at ${formatTime(savedPosition)} for "${track.title}"`,
+            `Stream interrupted at ${formatTime(savedPosition)} for "${track.title}" (code ${mediaError?.code})`,
             e,
           );
 
-          // If device is offline (airplane mode, tunnel, loss of cell service), pause and retain position
+          // If device is genuinely offline (airplane mode, tunnel), pause and retain position
           if (!navigator.onLine) {
             pendingSeekTimeRef.current = savedPosition;
             setIsPlaying(false);
             isPlayingRef.current = false;
+            setIsBuffering(false);
+            isBufferingRef.current = false;
             window.dispatchEvent(
               new CustomEvent('audiohub:stream-hiccup', {
                 detail: {
@@ -1613,20 +1662,31 @@ export const PlayerProvider: React.FC<{ children: React.ReactNode }> = ({ childr
             return;
           }
 
-          if (retryCountRef.current < 2) {
-            retryCountRef.current += 1;
+          // Cellular / transient socket drop retry loop with exponential backoff
+          if (retryCountRef.current < maxPlaybackRetries) {
+            const attempt = retryCountRef.current + 1;
+            retryCountRef.current = attempt;
             pendingSeekTimeRef.current = savedPosition;
+            isRetryingRef.current = true;
+            setIsBuffering(true);
+    isBufferingRef.current = true;
+    isRetryingRef.current = false;
+            isBufferingRef.current = true;
+
+            const delay = retryBackoffDelays[attempt - 1] || 3000;
             window.dispatchEvent(
               new CustomEvent('audiohub:stream-hiccup', {
                 detail: {
-                  message: `Re-syncing audio stream (attempt ${retryCountRef.current}) at ${formatTime(savedPosition)}...`,
+                  message: `Re-syncing audio stream (attempt ${attempt}/${maxPlaybackRetries}) at ${formatTime(savedPosition)}...`,
                   time: savedPosition,
                 },
               }),
             );
 
-            setTimeout(() => {
-              if (activeDeckRef.current === deckId) {
+            if (retryTimerRef.current) clearTimeout(retryTimerRef.current);
+            retryTimerRef.current = setTimeout(() => {
+              retryTimerRef.current = null;
+              if (activeDeckRef.current === deckId && currentTrackRef.current?.id === track.id) {
                 deck.src = getStreamUrl(track, {
                   retry: retryCountRef.current,
                   t: Date.now(),
@@ -1643,20 +1703,24 @@ export const PlayerProvider: React.FC<{ children: React.ReactNode }> = ({ childr
                     playbackLogger.log(
                       'warn',
                       'playback',
-                      `Play retry failed: ${err?.message || err}`,
+                      `Play retry ${attempt} failed: ${err?.message || err}`,
                     );
                   });
               }
-            }, 800);
+            }, delay);
             return;
           }
 
+          // Exhausted all 5 retries over ~35s
+          isRetryingRef.current = false;
+          setIsBuffering(false);
+          isBufferingRef.current = false;
           const title = track.title || 'Song';
           const artist = track.artist || 'Unknown';
           playbackLogger.log(
             'error',
             'stream',
-            `Stream failed after retries: "${title}" by ${artist}`,
+            `Stream failed after ${maxPlaybackRetries} retries: "${title}" by ${artist}`,
           );
           setAudioError(
             `Audio stream error: "${title}" by ${artist} could not be played. Advancing...`,
@@ -1680,11 +1744,16 @@ export const PlayerProvider: React.FC<{ children: React.ReactNode }> = ({ childr
       });
 
       deck.addEventListener('pause', () => {
-        // Ignore automatic browser pause events fired right before 'ended' or during track src transitions
+        // Ignore automatic browser pause events fired:
+        // - right before 'ended'
+        // - during track transitions / crossfade
+        // - during buffer underruns / cellular reconnects (isBuffering or isRetrying)
         if (
           activeDeckRef.current === deckId &&
           !isCrossfadingRef.current &&
           !isTransitioningRef.current &&
+          !isBufferingRef.current &&
+          !isRetryingRef.current &&
           !deck.ended
         ) {
           setIsPlaying(false);
@@ -1711,7 +1780,12 @@ export const PlayerProvider: React.FC<{ children: React.ReactNode }> = ({ childr
     const handleOnline = () => {
       playbackLogger.log('info', 'network', 'Network restored. Re-syncing audio stream...');
       const track = currentTrackRef.current;
-      if (track && pendingSeekTimeRef.current > 0) {
+      if (track && (isRetryingRef.current || isBufferingRef.current || pendingSeekTimeRef.current > 0)) {
+        if (retryTimerRef.current) {
+          clearTimeout(retryTimerRef.current);
+          retryTimerRef.current = null;
+        }
+        retryCountRef.current = 0;
         retryCurrentTrack();
       }
     };
@@ -1729,6 +1803,7 @@ export const PlayerProvider: React.FC<{ children: React.ReactNode }> = ({ childr
       document.removeEventListener('visibilitychange', handleVisibilityChange);
       window.removeEventListener('online', handleOnline);
       if (crossfadeTimerRef.current) clearInterval(crossfadeTimerRef.current);
+      if (retryTimerRef.current) clearTimeout(retryTimerRef.current);
       deckA.pause();
       deckA.src = '';
       deckB.pause();
@@ -1804,8 +1879,11 @@ export const PlayerProvider: React.FC<{ children: React.ReactNode }> = ({ childr
   // Preemptive background server prefetching for upcoming queue tracks
   useEffect(() => {
     if (queue.length === 0 || queueIndex < 0) return;
-    const upcoming = queue.slice(queueIndex + 1, queueIndex + 5).map((t) => t.id);
-    if (upcoming.length > 0) {
+    const upcomingTracks = queue
+      .slice(queueIndex + 1, queueIndex + 5)
+      .filter((t) => Boolean(t && t.id));
+
+    if (upcomingTracks.length > 0) {
       // Tell backend to resolve YouTube video IDs & pre-cache upcoming tracks to local disk
       const headers: Record<string, string> = { 'Content-Type': 'application/json' };
       const uid = localStorage.getItem('azify_user_id') || localStorage.getItem('audiohub_user_id');
@@ -1816,7 +1894,19 @@ export const PlayerProvider: React.FC<{ children: React.ReactNode }> = ({ childr
       fetch(resolveApiUrl('/api/v1/stream/prefetch'), {
         method: 'POST',
         headers,
-        body: JSON.stringify({ track_ids: upcoming }),
+        body: JSON.stringify({
+          track_ids: upcomingTracks.map((t) => t.id),
+          tracks: upcomingTracks.map((t) => ({
+            id: t.id,
+            title: t.title,
+            artist: t.artist,
+            album: t.album,
+            cover_url: t.cover_url,
+            duration_seconds: t.duration_seconds,
+            source_type: t.source_type,
+            source_id: t.source_id,
+          })),
+        }),
       }).catch(() => {});
     }
   }, [queue, queueIndex]);
@@ -1838,12 +1928,15 @@ export const PlayerProvider: React.FC<{ children: React.ReactNode }> = ({ childr
         return;
       }
 
-      // 2. If UI thinks we are playing, but the active <audio> deck is paused
-      if (deck.paused) {
+      // 2. If UI thinks we are playing, but the active <audio> deck is paused and not currently retrying
+      if (deck.paused && !isRetryingRef.current) {
         if (deck.readyState >= 2) {
           isTransitioningRef.current = false;
           safePlayDeck(deck, track);
-        } else if (Date.now() - trackStartTimeRef.current > 8000 && retryCountRef.current < 2) {
+        } else if (
+          Date.now() - trackStartTimeRef.current > 8000 &&
+          retryCountRef.current < maxPlaybackRetries
+        ) {
           isTransitioningRef.current = false;
           retryCurrentTrack();
         }
@@ -2072,6 +2165,8 @@ export const PlayerProvider: React.FC<{ children: React.ReactNode }> = ({ childr
     }, 1500);
 
     setIsBuffering(true);
+    isBufferingRef.current = true;
+    isRetryingRef.current = false;
     setAudioError(null);
     setIsPlaying(true);
     isPlayingRef.current = true;
@@ -2182,15 +2277,18 @@ export const PlayerProvider: React.FC<{ children: React.ReactNode }> = ({ childr
     const savedPosition =
       activeDeck.currentTime || currentTimeRef.current || pendingSeekTimeRef.current || 0;
     pendingSeekTimeRef.current = savedPosition;
-    retryCountRef.current = 1;
+    retryCountRef.current = Math.min(retryCountRef.current + 1, maxPlaybackRetries);
+    isRetryingRef.current = true;
+    setIsBuffering(true);
+    isBufferingRef.current = true;
 
     playbackLogger.log(
       'info',
       'playback',
-      `Re-syncing stream for "${track.title}" at ${formatTime(savedPosition)}`,
+      `Re-syncing stream for "${track.title}" at ${formatTime(savedPosition)} (attempt ${retryCountRef.current})`,
     );
 
-    activeDeck.src = getStreamUrl(track, { retry: 1, t: Date.now() });
+    activeDeck.src = getStreamUrl(track, { retry: retryCountRef.current, t: Date.now() });
     activeDeck.load();
     activeDeck
       .play()
@@ -2198,8 +2296,17 @@ export const PlayerProvider: React.FC<{ children: React.ReactNode }> = ({ childr
         if (pendingSeekTimeRef.current > 0) {
           activeDeck.currentTime = pendingSeekTimeRef.current;
         }
+        isRetryingRef.current = false;
+        setIsBuffering(false);
+        isBufferingRef.current = false;
       })
-      .catch(console.warn);
+      .catch((err) => {
+        playbackLogger.log(
+          'warn',
+          'playback',
+          `Manual/automatic retry failed: ${err?.message || err}`,
+        );
+      });
   };
 
   const togglePlay = () => {
