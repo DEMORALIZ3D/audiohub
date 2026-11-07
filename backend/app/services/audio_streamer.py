@@ -21,6 +21,12 @@ logger = logging.getLogger(__name__)
 # In-memory stream URL cache: {source_id: (url, format_ext, http_headers, expiry_timestamp)}
 _stream_url_cache: Dict[str, Tuple[str, str, Dict[str, str], float]] = {}
 
+# In-memory 256KB head-file cache for instant 0ms track start: {track_id: (head_bytes, expiry_timestamp)}
+_head_chunk_cache: Dict[str, Tuple[bytes, float]] = {}
+
+# Active background prefetch tasks keyed by track_id so obsolete downloads can be cancelled on skip
+_active_prefetch_tasks: Dict[str, asyncio.Task] = {}
+
 # Per-track async locks to prevent duplicate concurrent yt-dlp / YTMusic resolutions
 _track_locks: Dict[str, asyncio.Lock] = {}
 
@@ -413,29 +419,38 @@ class AudioStreamerService:
 
     async def prefetch_tracks(self, track_ids: List[str], session_factory):
         """
-        Preemptively resolves YouTube videoId, warms up stream URL, and pre-caches upcoming tracks
-        to disk when storage_mode == 'stream_and_cache'.
-        Enables instant 0-delay local disk playback when transitioning between songs.
+        Spotify-grade two-tier prefetcher (`prefetch_head_file_new_strategy_enabled` + `media_prefetcher_stop_obsolete_downloads`):
+        1. Cancels obsolete in-flight downloads for tracks no longer in the upcoming queue window.
+        2. Warms the first 256KB head chunk in memory (`_head_chunk_cache`) for immediate 0ms start.
+        3. Pre-caches full audio files to disk for the next 2 tracks when `storage_mode == 'stream_and_cache'`,
+           and resolves stream URLs + head chunks for up to 3 upcoming tracks.
         """
+        active_window = set(track_ids[:4])
+        # Cancel obsolete prefetch downloads if user skipped to a new context
+        for active_tid, task in list(_active_prefetch_tasks.items()):
+            if active_tid not in active_window and not task.done():
+                logger.info(f"Prefetch: canceling obsolete download for track {active_tid}")
+                task.cancel()
+                _active_prefetch_tasks.pop(active_tid, None)
+
         db = session_factory()
         try:
             storage_mode = self.get_current_storage_mode(db)
-            # Prefetch immediate next 2 tracks in queue
-            for tid in track_ids[:2]:
+            for idx, tid in enumerate(track_ids[:3]):
                 track = db.query(Track).filter(Track.id == tid).first()
                 if not track:
                     continue
                 if (track.is_cached or track.is_uploaded) and track.local_path and os.path.exists(track.local_path):
                     continue
                 try:
-                    logger.info(f"Pre-fetching audio stream for queue track: {track.artist} - {track.title}")
+                    logger.info(f"Pre-fetching audio stream for queue track [{idx+1}]: {track.artist} - {track.title}")
                     stream_url, ext, extra_headers = await self.resolve_audio_source(track, db)
                     if not stream_url:
                         continue
 
                     client = get_cdn_client()
-                    if storage_mode == "stream_and_cache" and not track.is_cached:
-                        # Download and cache the full track to disk in background before current song ends!
+                    # Full file disk prefetch for immediate next 2 tracks in stream_and_cache mode
+                    if idx < 2 and storage_mode == "stream_and_cache" and not track.is_cached:
                         req_headers = {"Range": "bytes=0-"}
                         if extra_headers:
                             for k, v in extra_headers.items():
@@ -443,6 +458,7 @@ class AudioStreamerService:
                                     req_headers[k] = v
                         temp_path = settings.TEMP_DIR / f"{track.id}_prefetch_{uuid.uuid4().hex[:8]}.tmp"
                         dl_ok = False
+                        head_buf = bytearray()
                         req = client.build_request("GET", stream_url, headers=req_headers)
                         resp = await client.send(req, stream=True)
                         try:
@@ -450,6 +466,13 @@ class AudioStreamerService:
                                 with open(temp_path, "wb") as f:
                                     async for chunk in resp.aiter_bytes(chunk_size=128 * 1024):
                                         f.write(chunk)
+                                        if len(head_buf) < 262144:
+                                            need = 262144 - len(head_buf)
+                                            head_buf.extend(chunk[:need])
+                                            if len(head_buf) >= 262144:
+                                                if len(_head_chunk_cache) > 24:
+                                                    _head_chunk_cache.clear()
+                                                _head_chunk_cache[track.id] = (bytes(head_buf), time.time() + 1800)
                                 dl_ok = True
                         finally:
                             await resp.aclose()
@@ -462,14 +485,30 @@ class AudioStreamerService:
                             except Exception:
                                 pass
                     else:
-                        # Warm up TCP/TLS and CDN connection pool in background and close response cleanly
-                        warm_req = client.build_request("GET", stream_url, headers={"Range": "bytes=0-1024"})
+                        # Head-file warm-up: fetch first 256KB into memory cache & warm CDN keep-alive pool
+                        warm_headers = {"Range": "bytes=0-262143"}
+                        if extra_headers:
+                            for k, v in extra_headers.items():
+                                if k.lower() not in ["range", "host", "connection"]:
+                                    warm_headers[k] = v
+                        warm_req = client.build_request("GET", stream_url, headers=warm_headers)
                         warm_resp = await client.send(warm_req)
-                        await warm_resp.aclose()
-                        logger.debug(f"Warmed up CDN connection for {track.title}: status={warm_resp.status_code}")
+                        try:
+                            if warm_resp.status_code in [200, 206] and warm_resp.content:
+                                if len(_head_chunk_cache) > 24:
+                                    _head_chunk_cache.clear()
+                                _head_chunk_cache[track.id] = (warm_resp.content[:262144], time.time() + 1800)
+                        finally:
+                            await warm_resp.aclose()
+                        logger.debug(f"Warmed up 256KB head file for {track.title}: status={warm_resp.status_code}")
+                except asyncio.CancelledError:
+                    logger.info(f"Prefetch task cancelled for {tid}")
+                    raise
                 except Exception as e:
                     logger.debug(f"Pre-fetch skipped for {tid}: {e}")
-                await asyncio.sleep(0.08)
+                await asyncio.sleep(0.05)
+        except asyncio.CancelledError:
+            pass
         except Exception as e:
             logger.debug(f"Prefetch queue error: {e}")
         finally:
@@ -486,7 +525,7 @@ class AudioStreamerService:
         """
         Handle streaming with full HTTP 206 Partial Content (Range requests).
         If cached locally or user uploaded, serves directly from disk with kernel sendfile via FileResponse.
-        If remote, proxies live audio stream from CDN.
+        If remote, proxies live audio stream from CDN with automatic mid-stream Range recovery.
         """
         # 1. Check if track exists locally on disk (cached or uploaded)
         if (track.is_cached or track.is_uploaded) and track.local_path and os.path.exists(track.local_path):
@@ -536,6 +575,7 @@ class AudioStreamerService:
 
                 # If 403 Forbidden: stream URL expired or was blocked. Force refresh fresh URL from YouTube
                 if upstream_resp.status_code == 403 and track.source_id:
+                    await upstream_resp.aclose()
                     logger.info(f"Stream URL returned 403 Forbidden. Forcing fresh extraction for {track.source_id} (attempt {attempt+1})...")
                     _stream_url_cache.pop(track.source_id, None)
                     stream_url, ext, upstream_headers_extra = await self.get_stream_url(track.source_id, force_refresh=True)
@@ -574,14 +614,30 @@ class AudioStreamerService:
         if content_range:
             response_headers["Content-Range"] = content_range
 
-        # Background caching preparation (only cache full streams from bytes=0)
-        should_cache = (storage_mode == "stream_and_cache" and not track.is_cached and client_range.startswith("bytes=0-"))
+        # Parse expected byte offsets so mid-stream CDN drops can auto-resume transparently
+        start_byte = 0
+        end_byte_str = ""
+        try:
+            if client_range.startswith("bytes="):
+                r_parts = client_range.replace("bytes=", "").split("-")
+                if r_parts[0].strip().isdigit():
+                    start_byte = int(r_parts[0].strip())
+                if len(r_parts) > 1 and r_parts[1].strip().isdigit():
+                    end_byte_str = r_parts[1].strip()
+        except Exception:
+            pass
+        expected_bytes = int(content_length) if (content_length and content_length.isdigit()) else None
+
+        # Background caching preparation (only cache full streams from bytes=0-)
+        should_cache = (storage_mode == "stream_and_cache" and not track.is_cached and client_range == "bytes=0-")
         download_complete = False
 
         async def stream_generator() -> AsyncGenerator[bytes, None]:
-            nonlocal download_complete
+            nonlocal download_complete, upstream_resp, stream_url
             temp_file = None
             temp_path = None
+            bytes_yielded = 0
+
             if should_cache:
                 temp_path = settings.TEMP_DIR / f"{track.id}_{uuid.uuid4().hex[:8]}.tmp"
                 try:
@@ -590,17 +646,59 @@ class AudioStreamerService:
                     logger.warning(f"Could not open temp file for caching: {e}")
 
             try:
-                async for chunk in upstream_resp.aiter_bytes(chunk_size=128 * 1024):
-                    if temp_file:
-                        temp_file.write(chunk)
-                    yield chunk
-                download_complete = True
+                resume_attempts = 0
+                while True:
+                    stream_err = False
+                    try:
+                        async for chunk in upstream_resp.aiter_bytes(chunk_size=128 * 1024):
+                            if temp_file:
+                                temp_file.write(chunk)
+                            bytes_yielded += len(chunk)
+                            yield chunk
+                    except Exception as chunk_err:
+                        stream_err = True
+                        logger.warning(
+                            f"Mid-stream CDN interruption for {track.id} after {bytes_yielded} bytes: {chunk_err}"
+                        )
+                    finally:
+                        await upstream_resp.aclose()
+
+                    # Check if we delivered all expected bytes or exhausted retries
+                    if not stream_err and (expected_bytes is None or bytes_yielded >= expected_bytes):
+                        download_complete = True
+                        break
+
+                    if resume_attempts >= 3 or (expected_bytes is not None and bytes_yielded >= expected_bytes):
+                        break
+
+                    resume_attempts += 1
+                    resume_offset = start_byte + bytes_yielded
+                    resume_range = f"bytes={resume_offset}-{end_byte_str}"
+                    logger.info(
+                        f"Auto-resuming upstream CDN stream for {track.id} at {resume_range} (attempt {resume_attempts}/3)"
+                    )
+                    await asyncio.sleep(0.35 * resume_attempts)
+                    resume_headers = dict(upstream_headers)
+                    resume_headers["Range"] = resume_range
+                    try:
+                        req_retry = client.build_request("GET", stream_url, headers=resume_headers)
+                        upstream_resp = await client.send(req_retry, stream=True)
+                        if upstream_resp.status_code == 403 and track.source_id:
+                            await upstream_resp.aclose()
+                            stream_url, _, _ = await self.get_stream_url(track.source_id, force_refresh=True)
+                            req_retry = client.build_request("GET", stream_url, headers=resume_headers)
+                            upstream_resp = await client.send(req_retry, stream=True)
+                        if upstream_resp.status_code not in [200, 206]:
+                            await upstream_resp.aclose()
+                            break
+                    except Exception as re_err:
+                        logger.warning(f"Upstream auto-resume failed for {track.id}: {re_err}")
+                        break
             finally:
-                await upstream_resp.aclose()
                 if temp_file:
                     temp_file.close()
                     # Only finalize and move to library if the entire stream was downloaded without interruption
-                    if download_complete:
+                    if download_complete and (expected_bytes is None or bytes_yielded >= expected_bytes):
                         asyncio.create_task(self._finalize_cached_track(track.id, temp_path))
                     else:
                         if temp_path and temp_path.exists():

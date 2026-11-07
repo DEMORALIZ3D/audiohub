@@ -22,32 +22,33 @@ export function isTvPlatform(): boolean {
  * Checks if the frontend is running inside a packaged native container
  * (Capacitor Android/iOS APK, or Tizen / webOS standalone package loaded via file://).
  *
- * IMPORTANT: Web browsers and PWAs loaded over HTTP/HTTPS are NEVER standalone apps.
- * They are served directly from a server origin, so they must never be prompted for a backend.
+ * IMPORTANT: Capacitor Android serves local assets from https://localhost or http://localhost,
+ * so we must check `Capacitor.isNativePlatform()` BEFORE checking `window.location.protocol`.
  */
 export function isStandaloneApp(): boolean {
   if (typeof window === 'undefined') return false;
 
-  // Any app served over HTTP or HTTPS is a Web / PWA site with a known server origin
-  if (window.location.protocol === 'http:' || window.location.protocol === 'https:') {
-    return false;
-  }
-
-  // Local file protocol (Samsung Tizen WGT, LG webOS IPK, Electron file package)
-  const isFile = window.location.protocol === 'file:';
-
-  // Capacitor native platform (packaged Android/iOS app)
+  // Capacitor native platform (packaged Android/iOS APK)
   const isCapacitorNative = Boolean(
     typeof (window as any).Capacitor?.isNativePlatform === 'function' &&
       (window as any).Capacitor.isNativePlatform(),
   );
+  if (isCapacitorNative) {
+    return true;
+  }
 
-  return isFile || isCapacitorNative;
+  // Local file protocol (Samsung Tizen WGT, LG webOS IPK, Electron file package)
+  if (window.location.protocol === 'file:' || window.location.protocol === 'capacitor:') {
+    return true;
+  }
+
+  // Any regular browser or PWA served over HTTP or HTTPS from a real server origin
+  return false;
 }
 
 /**
  * Returns the active server base URL (e.g. 'https://music.example.com' or 'http://192.168.1.100:4533').
- * For Web and PWA, always defaults to window.location.origin.
+ * For Web and PWA, defaults to window.location.origin.
  * For packaged apps (Capacitor / Tizen file://), returns the stored URL or empty string.
  */
 export function getServerBaseUrl(): string {
@@ -56,6 +57,13 @@ export function getServerBaseUrl(): string {
   if (stored && stored.trim()) {
     return stored.trim().replace(/\/+$/, '');
   }
+
+  // In a packaged native app (Capacitor Android https://localhost or file://),
+  // window.location.origin is the local WebView asset bridge, NOT the backend server!
+  if (isStandaloneApp()) {
+    return '';
+  }
+
   // For Web & PWA (HTTP/HTTPS): the origin that served the app IS the backend server!
   if (
     typeof window.location !== 'undefined' &&

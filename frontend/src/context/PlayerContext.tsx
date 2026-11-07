@@ -291,6 +291,8 @@ export const PlayerProvider: React.FC<{ children: React.ReactNode }> = ({ childr
   const isTransitioningRef = useRef<boolean>(false);
   const crossfadeTimerRef = useRef<any>(null);
   const retryCountRef = useRef<number>(0);
+  const stutterCountRef = useRef<number>(0);
+  const prebufferWaitStartRef = useRef<number>(0);
   const prebufferedTrackIdRef = useRef<string | null>(null);
   const volumeRef = useRef<number>(0.8);
   volumeRef.current = volume;
@@ -682,6 +684,12 @@ export const PlayerProvider: React.FC<{ children: React.ReactNode }> = ({ childr
 
   // Audio Device Selection & Connect Modal
   const [showDeviceModal, setShowDeviceModal] = useState(false);
+
+  useEffect(() => {
+    const handleOpenPicker = () => setShowDeviceModal(true);
+    window.addEventListener('audiohub:open-device-picker', handleOpenPicker);
+    return () => window.removeEventListener('audiohub:open-device-picker', handleOpenPicker);
+  }, []);
   const [audioOutputDevices, setAudioOutputDevices] = useState<AudioOutputDevice[]>([]);
   const [activeAudioOutputId, setActiveAudioOutputId] = useState<string>(() => {
     try {
@@ -1519,6 +1527,47 @@ export const PlayerProvider: React.FC<{ children: React.ReactNode }> = ({ childr
       }
     } catch {}
 
+    const getBufferedAheadSeconds = (deck: HTMLAudioElement): number => {
+      try {
+        const cur = deck.currentTime || 0;
+        const buf = deck.buffered;
+        for (let i = 0; i < buf.length; i++) {
+          if (buf.start(i) <= cur + 0.5 && buf.end(i) >= cur) {
+            return Math.max(0, buf.end(i) - cur);
+          }
+        }
+      } catch {}
+      return 0;
+    };
+
+    const tryResumeFromAdaptivePrebuffer = (deck: HTMLAudioElement) => {
+      if (!isBufferingRef.current) return;
+      const cur = deck.currentTime || 0;
+      const dur = deck.duration || durationRef.current || 0;
+      const stutters = stutterCountRef.current;
+
+      // Spotify native adaptive prebuffer watermark (`max_prebuffer_duration_setting_when_stuttering`):
+      // 0s on initial start, 4.0s (4000ms) on first mid-song underrun, 8.0s (8000ms) on repeated underruns
+      if (stutters > 0 && cur > 1.5 && deck.readyState < 4) {
+        const targetBufferSec = stutters === 1 ? 4.0 : 8.0;
+        const bufferedAhead = getBufferedAheadSeconds(deck);
+        const remainingTrackSec = dur > cur ? dur - cur : 999;
+        const waitedMs = Date.now() - prebufferWaitStartRef.current;
+        if (
+          bufferedAhead < Math.min(targetBufferSec, remainingTrackSec - 0.5) &&
+          waitedMs < 5000
+        ) {
+          return;
+        }
+      }
+
+      setIsBuffering(false);
+      isBufferingRef.current = false;
+      if (isPlayingRef.current && deck.paused && !deck.ended) {
+        safePlayDeck(deck, currentTrackRef.current || ({ title: 'Track' } as Track));
+      }
+    };
+
     const setupDeck = (deck: HTMLAudioElement, deckId: 'A' | 'B') => {
       deck.addEventListener('timeupdate', () => {
         if (activeDeckRef.current === deckId) {
@@ -1536,9 +1585,29 @@ export const PlayerProvider: React.FC<{ children: React.ReactNode }> = ({ childr
             savePlaybackSession(false);
           }
 
-          // Natural crossfade check
           const dur = deck.duration;
           const cur = deck.currentTime;
+
+          // Spotify 75% (0x4b/100) track completion threshold: pre-warm next track into browser HTTP media cache
+          if (dur > 15 && cur / dur >= 0.75) {
+            const nextUp = queueRef.current[queueIndexRef.current + 1];
+            if (nextUp && nextUp.id && prebufferedTrackIdRef.current !== nextUp.id) {
+              prebufferedTrackIdRef.current = nextUp.id;
+              try {
+                if (!prefetchAudioRef.current) {
+                  const pa = new Audio();
+                  pa.preload = 'auto';
+                  pa.muted = true;
+                  pa.volume = 0;
+                  prefetchAudioRef.current = pa;
+                }
+                prefetchAudioRef.current.src = getStreamUrl(nextUp);
+                prefetchAudioRef.current.load();
+              } catch {}
+            }
+          }
+
+          // Natural crossfade check
           const cf = crossfadeDurationRef.current;
           if (
             cf > 0 &&
@@ -1567,29 +1636,49 @@ export const PlayerProvider: React.FC<{ children: React.ReactNode }> = ({ childr
 
       deck.addEventListener('loadstart', () => {
         if (activeDeckRef.current === deckId) {
+          stutterCountRef.current = 0;
+          prebufferWaitStartRef.current = Date.now();
           setIsBuffering(true);
           isBufferingRef.current = true;
         }
       });
       deck.addEventListener('waiting', () => {
         if (activeDeckRef.current === deckId) {
+          if (deck.currentTime > 1.5 && !isTransitioningRef.current) {
+            stutterCountRef.current = Math.min(4, stutterCountRef.current + 1);
+            prebufferWaitStartRef.current = Date.now();
+          }
           setIsBuffering(true);
           isBufferingRef.current = true;
         }
       });
       deck.addEventListener('stalled', () => {
         if (activeDeckRef.current === deckId) {
+          if (deck.currentTime > 1.5 && !isTransitioningRef.current) {
+            stutterCountRef.current = Math.min(4, stutterCountRef.current + 1);
+            prebufferWaitStartRef.current = Date.now();
+          }
           setIsBuffering(true);
           isBufferingRef.current = true;
         }
       });
       deck.addEventListener('canplay', () => {
         if (activeDeckRef.current === deckId) {
+          tryResumeFromAdaptivePrebuffer(deck);
+        }
+      });
+      deck.addEventListener('canplaythrough', () => {
+        if (activeDeckRef.current === deckId) {
           setIsBuffering(false);
           isBufferingRef.current = false;
           if (isPlayingRef.current && deck.paused && !deck.ended) {
             safePlayDeck(deck, currentTrackRef.current || ({ title: 'Track' } as Track));
           }
+        }
+      });
+      deck.addEventListener('progress', () => {
+        if (activeDeckRef.current === deckId && isBufferingRef.current) {
+          tryResumeFromAdaptivePrebuffer(deck);
         }
       });
       deck.addEventListener('playing', () => {

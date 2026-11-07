@@ -1,6 +1,7 @@
 import type React from 'react';
 import { createContext, useCallback, useContext, useEffect, useRef, useState } from 'react';
 import type { Track } from '../types';
+import { getServerBaseUrl } from '../utils/apiConfig';
 import { resolveTrackCoverUrl } from '../utils/formatters';
 
 declare global {
@@ -171,13 +172,17 @@ export const CastProvider: React.FC<{ children: React.ReactNode }> = ({ children
   }, []);
 
   const requestSession = async () => {
-    if (!window.cast?.framework) return;
+    if (!window.cast?.framework) {
+      window.dispatchEvent(new CustomEvent('audiohub:open-device-picker'));
+      return;
+    }
     try {
       const castContext = window.cast.framework.CastContext.getInstance();
       await castContext.requestSession();
     } catch (e: any) {
       if (e !== 'cancel') {
         console.warn('Cast request session error:', e);
+        window.dispatchEvent(new CustomEvent('audiohub:open-device-picker'));
       }
     }
   };
@@ -210,6 +215,7 @@ export const CastProvider: React.FC<{ children: React.ReactNode }> = ({ children
       }, 5000);
 
       // Absolute stream URL reachable by Google Cast speaker with metadata query params
+      const baseOrigin = getServerBaseUrl() || window.location.origin;
       const userId = localStorage.getItem('audiohub_user_id');
       const params = new URLSearchParams();
       if (userId) params.set('user_id', userId);
@@ -217,7 +223,7 @@ export const CastProvider: React.FC<{ children: React.ReactNode }> = ({ children
       if (track.artist) params.set('artist', track.artist);
       if (track.album) params.set('album', track.album);
       const qs = params.toString();
-      const streamUrl = `${window.location.origin}/api/v1/stream/${track.id}${qs ? `?${qs}` : ''}`;
+      const streamUrl = `${baseOrigin}/api/v1/stream/${track.id}${qs ? `?${qs}` : ''}`;
 
       const mediaInfo = new window.chrome.cast.media.MediaInfo(streamUrl, 'audio/mp4');
       mediaInfo.metadata = new window.chrome.cast.media.MusicTrackMediaMetadata();
@@ -227,7 +233,7 @@ export const CastProvider: React.FC<{ children: React.ReactNode }> = ({ children
       const resolvedCover = resolveTrackCoverUrl(track);
       if (resolvedCover) {
         const fullCover = resolvedCover.startsWith('/')
-          ? `${window.location.origin}${resolvedCover}`
+          ? `${baseOrigin}${resolvedCover}`
           : resolvedCover;
         mediaInfo.metadata.images = [{ url: fullCover }];
       }

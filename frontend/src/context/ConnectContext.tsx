@@ -1,6 +1,7 @@
 import type React from 'react';
 import { createContext, useContext, useEffect, useMemo, useRef, useState } from 'react';
 import type { ConnectDevice, Track } from '../types';
+import { getServerBaseUrl } from '../utils/apiConfig';
 import { detectDeviceNameFromUa, detectDeviceTypeFromUa } from '../utils/deviceUtils';
 import { resolveDisplayTrack } from '../utils/formatters';
 import { timeSync } from '../utils/timeSync';
@@ -480,8 +481,22 @@ export const ConnectProvider: React.FC<{ children: React.ReactNode }> = ({ child
       if (isCancelled) return;
 
       const userId = localStorage.getItem('audiohub_user_id') || '';
-      const protocol = window.location.protocol === 'https:' ? 'wss:' : 'ws:';
-      const wsUrl = `${protocol}//${window.location.host}/api/v1/connect/ws?user_id=${encodeURIComponent(userId)}`;
+      const serverBase = getServerBaseUrl();
+      let wsUrl = '';
+      if (serverBase) {
+        const wsBase = serverBase.replace(/^http/, 'ws');
+        wsUrl = `${wsBase}/api/v1/connect/ws?user_id=${encodeURIComponent(userId)}`;
+      } else if (
+        typeof window !== 'undefined' &&
+        (window.location.protocol === 'http:' || window.location.protocol === 'https:') &&
+        window.location.host !== 'localhost'
+      ) {
+        const protocol = window.location.protocol === 'https:' ? 'wss:' : 'ws:';
+        wsUrl = `${protocol}//${window.location.host}/api/v1/connect/ws?user_id=${encodeURIComponent(userId)}`;
+      } else {
+        reconnectTimeoutRef.current = setTimeout(connectWs, 3000);
+        return;
+      }
 
       try {
         const ws = new WebSocket(wsUrl);

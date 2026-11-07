@@ -22,6 +22,9 @@ allprojects {
         google()
         mavenCentral()
     }
+    if (System.getenv("GRADLE_BUILD_DIR")) {
+        buildDir = new File(System.getenv("GRADLE_BUILD_DIR"), project.name)
+    }
     tasks.withType(JavaCompile).configureEach {
         sourceCompatibility = "17"
         targetCompatibility = "17"
