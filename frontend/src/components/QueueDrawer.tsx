@@ -130,7 +130,7 @@ export const QueueDrawer: React.FC = () => {
   const nextTracks = queue.slice(queueIndex + 1);
 
   return (
-    <div className="fixed right-0 top-0 bottom-0 sm:bottom-20 w-full sm:w-80 bg-[#121212] border-l border-[#282828] z-[60] flex flex-col p-4 text-white shadow-2xl animate-slideLeft pt-[max(1rem,env(safe-area-inset-top,0px))] pb-[max(1rem,env(safe-area-inset-bottom,0px))]">
+    <div className="fixed right-0 top-0 bottom-0 sm:bottom-20 w-full sm:w-80 bg-[#121212] border-l border-[#282828] z-[60] flex flex-col p-4 text-white shadow-2xl animate-slideLeft pt-[max(1rem,var(--safe-area-inset-top,env(safe-area-inset-top,0px)))] pb-[max(1rem,var(--safe-area-inset-bottom,env(safe-area-inset-bottom,0px)))]">
       <div className="flex items-center justify-between pb-3 border-b border-[#282828]">
         <h3 className="font-bold text-lg">Play Queue</h3>
         <button

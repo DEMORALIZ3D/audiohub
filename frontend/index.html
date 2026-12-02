@@ -13,10 +13,10 @@
     <meta name="apple-mobile-web-app-title" content="Audiohub" />
     <title>Audiohub - homelab entertainment</title>
   </head>
-  <body class="bg-black text-white antialiased select-none overflow-hidden h-screen w-screen">
+  <body class="bg-black text-white antialiased select-none overflow-hidden h-[100dvh] w-screen">
     <div id="root" class="h-full w-full"></div>
-    <!-- Google Cast Web SDK -->
-    <script src="https://www.gstatic.com/cv/js/sender/v1/cast_sender.js?loadCastFramework=1"></script>
+    <!-- Google Cast Web SDK (async defer so it never blocks mobile/offline cold load) -->
+    <script async defer src="https://www.gstatic.com/cv/js/sender/v1/cast_sender.js?loadCastFramework=1"></script>
     <script type="module" src="/src/main.tsx"></script>
 
     <script>

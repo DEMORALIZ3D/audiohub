@@ -143,7 +143,7 @@ export const MobileNowPlayingModal: React.FC<MobileNowPlayingModalProps> = ({
   const isLiked = isTrackLiked(activeTrack);
 
   return (
-    <div className="md:hidden fixed inset-0 z-50 bg-gradient-to-b from-[#333333] via-[#181818] to-[#121212] flex flex-col p-4 sm:p-6 pt-[max(1rem,env(safe-area-inset-top,0px))] pb-[max(1.25rem,env(safe-area-inset-bottom,0px))] text-white select-none animate-slideUp overflow-hidden">
+    <div className="md:hidden fixed inset-0 z-50 bg-gradient-to-b from-[#333333] via-[#181818] to-[#121212] flex flex-col p-4 sm:p-6 pt-[max(1rem,var(--safe-area-inset-top,env(safe-area-inset-top,0px)))] pb-[max(1.25rem,var(--safe-area-inset-bottom,env(safe-area-inset-bottom,0px)))] text-white select-none animate-slideUp overflow-hidden">
       {/* Background Full-Bleed Video (Cover or Backdrop behind Album Art) */}
       {!isRemote && canPlayVideo && youtubeVideoId && videoDisplayMode !== 'off' && (
         <VideoPlayerView

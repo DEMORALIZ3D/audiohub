@@ -84,8 +84,8 @@ export const Home: React.FC<{ onNavigateToPlaylist?: (id: string) => void }> = (
 
   return (
     <div className="flex-1 overflow-y-auto bg-gradient-to-b from-[#1e3264]/40 via-[#121212] to-[#121212] p-4 md:p-8 text-white pb-44">
-      {/* Mobile Top Brand Bar (Visible on mobile header with status-bar clearance) */}
-      <div className="md:hidden flex items-center gap-2.5 mb-4 pt-[max(env(safe-area-inset-top,0px),4.25rem)] min-w-0">
+      {/* Mobile Top Brand Bar (Single safe-area handled by App <main>) */}
+      <div className="md:hidden flex items-center gap-2.5 mb-4 pt-2 min-w-0">
         {brand.logoUrl && brand.logoUrl !== '/icon.svg?v=2' && brand.logoUrl !== '/icon.svg' ? (
           <img
             src={brand.logoUrl}

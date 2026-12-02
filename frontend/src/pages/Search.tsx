@@ -119,7 +119,7 @@ export const Search: React.FC<SearchProps> = ({
       className="flex-1 overflow-y-auto bg-[#121212] p-4 md:p-8 text-white flex flex-col pb-44"
     >
       {/* Search Bar Row: Input Box + YouTube Search Toggle */}
-      <div className="flex flex-col sm:flex-row items-stretch sm:items-center justify-between gap-3 mb-4 max-w-4xl pt-[max(env(safe-area-inset-top,0px),3rem)] md:pt-0">
+      <div className="flex flex-col sm:flex-row items-stretch sm:items-center justify-between gap-3 mb-4 max-w-4xl pt-2 md:pt-0">
         <div className="max-w-md w-full relative">
           <SearchIcon className="w-5 h-5 absolute left-3.5 top-1/2 -translate-y-1/2 text-spotify-gray" />
           <input

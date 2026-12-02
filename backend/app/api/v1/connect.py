@@ -248,6 +248,10 @@ async def connect_websocket(websocket: WebSocket, user_id: Optional[str] = Query
                             logger.warning(f"Error broadcasting party sync to {dev_id}: {e}")
 
             elif msg_type == "ping":
+                if assigned_device_id and current_user_id in _connected_devices:
+                    dev_entry = _connected_devices[current_user_id].get(assigned_device_id)
+                    if dev_entry:
+                        dev_entry["last_seen"] = time.time()
                 await websocket.send_text(json.dumps({"type": "pong"}))
 
     except WebSocketDisconnect:
@@ -282,8 +286,16 @@ class DeviceStateRequest(BaseModel):
 
 @router.get("/devices")
 async def get_online_devices(user_id: Optional[str] = Query(None)):
-    """REST endpoint returning online devices for current user."""
-    target_user = user_id or "anonymous"
+    """REST endpoint returning online devices & cached LAN Cast/DLNA speakers in <10ms."""
+    target_user = user_id
+    if not target_user:
+        db = SessionLocal()
+        try:
+            admin = db.query(User).filter(User.role == "super_admin").first() or db.query(User).first()
+            target_user = admin.id if admin else "anonymous"
+        finally:
+            db.close()
+
     devices = []
     now = time.time()
     if target_user in _connected_devices:
@@ -308,19 +320,22 @@ async def get_online_devices(user_id: Optional[str] = Query(None)):
                 "last_seen": dev_data.get("last_seen", now),
             })
 
+    # Return cached Cast/DLNA devices immediately without blocking HTTP requests;
+    # trigger a background refresh if cache is stale (>45s).
     try:
         from ...services.dlna_service import dlna_service
-        dlna_devs = await dlna_service.scan_devices()
-        devices.extend(dlna_devs)
-    except Exception as e:
-        logger.debug(f"DLNA device scan error: {e}")
-
-    try:
         from ...services.cast_service import cast_service
-        cast_devs = await cast_service.scan_devices()
-        devices.extend(cast_devs)
+        import asyncio
+
+        devices.extend(dlna_service.get_cached_devices())
+        devices.extend(cast_service.get_cached_devices())
+
+        if (now - dlna_service.last_scan_time) >= 45.0 and not dlna_service._scan_lock.locked():
+            asyncio.create_task(dlna_service.scan_devices())
+        if (now - cast_service.last_scan_time) >= 45.0 and not cast_service._scan_lock.locked():
+            asyncio.create_task(cast_service.scan_devices())
     except Exception as e:
-        logger.debug(f"Google Cast scan error: {e}")
+        logger.debug(f"Cast/DLNA cache read error: {e}")
 
     return {"devices": devices}
 

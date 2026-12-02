@@ -444,9 +444,45 @@ class RecommenderService:
         """
         date_str = datetime.now(timezone.utc).strftime("%Y-%m-%d")
         cache_key = f"daily_mixes_v3_{user_id}_{date_str}"
+        latest_key = f"daily_mixes_v3_{user_id}_latest"
         cached = cache_service.get(cache_key, db)
         if cached and isinstance(cached, list) and len(cached) >= 3:
             return cached
+
+        # Stale-while-revalidate: if yesterday/recent daily mixes exist, serve immediately in <5ms
+        # and regenerate today's mixes in a deduplicated background task.
+        stale_latest, _ = cache_service.get_with_stale(latest_key, max_stale_seconds=7 * 86400, db=db)
+        if stale_latest and isinstance(stale_latest, list) and len(stale_latest) >= 3:
+            async def _bg_regen():
+                try:
+                    from .. import database as app_db
+                    bg_db = app_db.SessionLocal()
+                    try:
+                        await self._compute_daily_mixes(user_id, bg_db, date_str, cache_key, latest_key, client_hour)
+                    finally:
+                        bg_db.close()
+                except Exception as e:
+                    logger.debug(f"Background daily mix regen failed for {user_id}: {e}")
+
+            asyncio.create_task(_bg_regen())
+            return stale_latest
+
+        return await cache_service.get_or_fetch(
+            cache_key,
+            ttl_seconds=86400,
+            fetcher=lambda: self._compute_daily_mixes(user_id, db, date_str, cache_key, latest_key, client_hour),
+            validator=lambda v: isinstance(v, list) and len(v) >= 3,
+        )
+
+    async def _compute_daily_mixes(
+        self,
+        user_id: str,
+        db: Session,
+        date_str: str,
+        cache_key: str,
+        latest_key: str,
+        client_hour: Optional[int] = None,
+    ) -> List[Dict[str, Any]]:
 
         telemetry = self.get_user_implicit_feedback(user_id, db)
         penalized_artists = telemetry["penalized_artists"]
@@ -534,11 +570,15 @@ class RecommenderService:
         ]
 
         if not artist_scores:
+            chart_results = await asyncio.gather(
+                *[metadata_service.get_playlist_details(ck) for _, ck, _ in curated_defaults],
+                return_exceptions=True,
+            )
             mixes = []
             for i, (_, chart_key, fallback_desc) in enumerate(curated_defaults):
                 mix_num = i + 1
-                chart_data = await metadata_service.get_playlist_details(chart_key)
-                tracks = chart_data.get("tracks", []) if chart_data else []
+                chart_data = chart_results[i] if not isinstance(chart_results[i], Exception) else {}
+                tracks = chart_data.get("tracks", []) if isinstance(chart_data, dict) else []
                 rng = random.Random(f"default_{date_str}_{mix_num}")
                 rotated_tracks = list(tracks)
                 rng.shuffle(rotated_tracks)
@@ -551,20 +591,24 @@ class RecommenderService:
                     "tracks": rotated_tracks[:30],
                 })
             cache_service.set(cache_key, mixes, ttl_seconds=86400, db=db)
+            cache_service.set(latest_key, mixes, ttl_seconds=86400 * 7, db=db)
             return mixes
 
         # Sort user's top artists (up to 12) so we can cluster related artists together
         top_artist_keys = sorted(artist_scores.keys(), key=lambda k: artist_scores[k], reverse=True)[:12]
 
-        # Fetch related artist graphs + candidate tracks concurrently for top artists
-        graph_tasks = [
-            self._fetch_deezer_artist_graph(
-                artist_display_names[ak],
-                artist_tracks_map[ak][0].title if artist_tracks_map.get(ak) else "",
-                sub_limit=25,
-            )
-            for ak in top_artist_keys
-        ]
+        # Fetch related artist graphs + candidate tracks concurrently with bounded semaphore
+        sem = asyncio.Semaphore(6)
+
+        async def _bounded_graph(ak: str):
+            async with sem:
+                return await self._fetch_deezer_artist_graph(
+                    artist_display_names[ak],
+                    artist_tracks_map[ak][0].title if artist_tracks_map.get(ak) else "",
+                    sub_limit=25,
+                )
+
+        graph_tasks = [_bounded_graph(ak) for ak in top_artist_keys]
         graph_results = await asyncio.gather(*graph_tasks, return_exceptions=True)
 
         artist_related_keys: Dict[str, Set[str]] = {}
@@ -774,6 +818,7 @@ class RecommenderService:
                     logger.warning(f"Failed to generate fallback Daily Mix {mix_num}: {e}")
 
         cache_service.set(cache_key, mixes, ttl_seconds=86400, db=db)
+        cache_service.set(latest_key, mixes, ttl_seconds=86400 * 7, db=db)
         return mixes
 
 

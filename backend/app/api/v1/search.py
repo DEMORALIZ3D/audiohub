@@ -43,15 +43,14 @@ async def search(
         for t in local_uploads
     ]
 
-    # 2. Check cache for external search results (30 min TTL)
+    # 2. Check cache for external search results (30 min TTL, singleflight deduplicated)
     cache_key = f"search_{clean_q}_{limit}_{int(include_yt)}"
-    cached_results = cache_service.get(cache_key, db)
-    if cached_results:
-        results = cached_results
-    else:
-        results = await metadata_service.search(query=q, limit=limit, include_yt=include_yt)
-        if results and (results.get("tracks") or results.get("playlists")):
-            cache_service.set(cache_key, results, ttl_seconds=1800, db=db)
+    results = await cache_service.get_or_fetch(
+        cache_key,
+        ttl_seconds=1800,
+        fetcher=lambda: metadata_service.search(query=q, limit=limit, include_yt=include_yt),
+        validator=lambda r: bool(r and (r.get("tracks") or r.get("playlists") or r.get("artists"))),
+    ) or {"tracks": [], "artists": [], "albums": [], "playlists": []}
 
     # 3. Combine: prepend uploaded tracks to search results
     all_tracks = upload_tracks + [t for t in results.get("tracks", []) if t["id"] not in {u["id"] for u in upload_tracks}]
@@ -102,9 +101,11 @@ async def search(
     top_result = None
     sorted_artists = results.get("artists", [])
     if sorted_artists and clean_q:
+        from ...services.metadata import _artist_name_similarity
         first_artist = sorted_artists[0]
         a_name = first_artist.get("name", "").strip().lower()
-        if a_name == clean_q or a_name.startswith(clean_q) or clean_q in a_name:
+        sim = _artist_name_similarity(clean_q, a_name)
+        if a_name == clean_q or a_name.startswith(clean_q) or clean_q in a_name or sim >= 0.78:
             top_result = {
                 "type": "artist",
                 "item": first_artist

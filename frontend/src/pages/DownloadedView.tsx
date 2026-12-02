@@ -57,7 +57,7 @@ export const DownloadedView: React.FC = () => {
   return (
     <div className="flex-1 overflow-y-auto bg-gradient-to-b from-[#14532d]/60 via-[#121212] to-[#121212] text-white flex flex-col pb-44 select-none">
       {/* Header */}
-      <div className="p-4 md:p-8 pb-4 md:pb-6 pt-[max(env(safe-area-inset-top,0px),2rem)] md:pt-8 flex flex-col sm:flex-row items-center sm:items-end gap-4 md:gap-6 text-center sm:text-left">
+      <div className="p-4 md:p-8 pb-4 md:pb-6 pt-3 md:pt-8 flex flex-col sm:flex-row items-center sm:items-end gap-4 md:gap-6 text-center sm:text-left">
         <div className="w-36 h-36 sm:w-48 sm:h-48 md:w-52 md:h-52 rounded-xl bg-gradient-to-br from-emerald-600 via-teal-600 to-green-700 shadow-2xl flex items-center justify-center flex-shrink-0">
           <ArrowDownCircle className="w-16 h-16 sm:w-20 sm:h-20 md:w-24 md:h-24 fill-white text-white drop-shadow-md" />
         </div>

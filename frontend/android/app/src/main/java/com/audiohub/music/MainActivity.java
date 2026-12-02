@@ -7,18 +7,26 @@ import android.os.Bundle;
 import android.view.Window;
 import android.webkit.WebSettings;
 import android.webkit.WebView;
+import androidx.core.view.WindowCompat;
+import androidx.core.view.WindowInsetsControllerCompat;
 import com.getcapacitor.BridgeActivity;
 
 public class MainActivity extends BridgeActivity {
     @Override
     public void onCreate(Bundle savedInstanceState) {
+        registerPlugin(NativeCastPlugin.class);
         super.onCreate(savedInstanceState);
 
         try {
             Window window = getWindow();
             if (window != null) {
-                window.setStatusBarColor(Color.parseColor("#09090b"));
-                window.setNavigationBarColor(Color.parseColor("#09090b"));
+                window.setStatusBarColor(Color.parseColor("#121212"));
+                window.setNavigationBarColor(Color.parseColor("#121212"));
+                WindowInsetsControllerCompat controller = WindowCompat.getInsetsController(window, window.getDecorView());
+                if (controller != null) {
+                    controller.setAppearanceLightStatusBars(false);
+                    controller.setAppearanceLightNavigationBars(false);
+                }
             }
         } catch (Exception ignored) {
         }

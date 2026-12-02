@@ -508,7 +508,7 @@ export const PlaylistView: React.FC<PlaylistViewProps> = ({ playlistId, onDelete
   return (
     <div className="flex-1 overflow-y-auto bg-gradient-to-b from-[#2a2a2a] via-[#121212] to-[#121212] text-white flex flex-col pb-44">
       {/* Navigation Breadcrumbs */}
-      <div className="pt-[max(env(safe-area-inset-top,0px),0.75rem)] md:pt-2 px-1">
+      <div className="pt-2 md:pt-2 px-1">
         <Breadcrumbs
           items={[
             { label: 'Dashboard', tab: 'home' },

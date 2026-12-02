@@ -224,7 +224,7 @@ export const ArtistViewSkeleton: React.FC = () => (
 export const HomeSkeleton: React.FC = () => (
   <div className="flex-1 overflow-y-auto bg-gradient-to-b from-[#1e3264]/40 via-[#121212] to-[#121212] p-4 md:p-8 text-white pb-44 animate-fadeIn">
     {/* Mobile Top Brand Bar Placeholder */}
-    <div className="md:hidden flex items-center gap-2.5 mb-4 pt-[max(env(safe-area-inset-top,0px),4.25rem)] min-w-0">
+    <div className="md:hidden flex items-center gap-2.5 mb-4 pt-2 min-w-0">
       <SkeletonBox className="w-8 h-8 rounded-lg flex-shrink-0" />
       <SkeletonBox className="h-6 w-24 rounded-md" />
     </div>

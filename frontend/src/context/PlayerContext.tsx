@@ -1,6 +1,11 @@
 import type React from 'react';
 import { createContext, useCallback, useContext, useEffect, useRef, useState } from 'react';
 import { BRAND_CONFIG } from '../config/branding';
+import {
+  cacheTrackAudio,
+  getCachedAudioBlobUrl,
+  prefetchUpcomingTracks,
+} from '../services/audioCache';
 import { getDownloadedBlob } from '../services/offlineStorage';
 import type {
   AudioOutputDevice,
@@ -307,6 +312,12 @@ export const PlayerProvider: React.FC<{ children: React.ReactNode }> = ({ childr
   );
 
   const prefetchAudioRef = useRef<HTMLAudioElement | null>(null);
+  const activeBlobUrlRef = useRef<string | null>(null);
+  const lastWatchdogTimeRef = useRef<number>(0);
+  const lastProgressWallRef = useRef<number>(Date.now());
+  const rollingPrefetchTrackIdRef = useRef<string | null>(null);
+  const bgCacheTrackIdRef = useRef<string | null>(null);
+  const wasRecoveringRef = useRef<boolean>(false);
   const currentTrackRef = useRef<Track | null>(null);
   currentTrackRef.current = currentTrack;
 
@@ -1373,11 +1384,41 @@ export const PlayerProvider: React.FC<{ children: React.ReactNode }> = ({ childr
 
     if (currentDeck) {
       currentDeck.dataset.trackId = nextTrack.id;
-      currentDeck.src = getStreamUrl(nextTrack);
       currentDeck.volume = userVol;
       currentDeck.currentTime = 0;
-      currentDeck.load();
-      safePlayDeck(currentDeck, nextTrack);
+
+      // Check offline downloads & rolling audio cache first so offline/tunnels advance seamlessly
+      (async () => {
+        let localBlobUrl: string | null = null;
+        try {
+          const offlineBlob = await getDownloadedBlob(nextTrack.id);
+          if (offlineBlob) {
+            localBlobUrl = URL.createObjectURL(offlineBlob);
+          } else {
+            localBlobUrl = await getCachedAudioBlobUrl(nextTrack.id);
+          }
+        } catch {}
+
+        if (currentTrackRef.current?.id !== nextTrack.id) {
+          if (localBlobUrl) URL.revokeObjectURL(localBlobUrl);
+          return;
+        }
+
+        if (activeBlobUrlRef.current) {
+          URL.revokeObjectURL(activeBlobUrlRef.current);
+          activeBlobUrlRef.current = null;
+        }
+
+        if (localBlobUrl) {
+          activeBlobUrlRef.current = localBlobUrl;
+          currentDeck.src = localBlobUrl;
+          playbackLogger.log('success', 'cache', `Instant cache playback: "${nextTrack.title}"`);
+        } else {
+          currentDeck.src = getStreamUrl(nextTrack);
+        }
+        currentDeck.load();
+        safePlayDeck(currentDeck, nextTrack);
+      })();
     }
 
     // Ensure metadata on backend & schedule scrobble
@@ -1587,6 +1628,25 @@ export const PlayerProvider: React.FC<{ children: React.ReactNode }> = ({ childr
 
           const dur = deck.duration;
           const cur = deck.currentTime;
+          lastWatchdogTimeRef.current = cur;
+          lastProgressWallRef.current = now;
+
+          // Rolling lookahead prefetch of next 2 tracks once current track reaches 20% or 15s
+          const curTrack = currentTrackRef.current;
+          if (
+            curTrack &&
+            rollingPrefetchTrackIdRef.current !== curTrack.id &&
+            ((dur > 10 && cur / dur >= 0.2) || cur >= 15)
+          ) {
+            rollingPrefetchTrackIdRef.current = curTrack.id;
+            const upcoming = queueRef.current.slice(
+              queueIndexRef.current + 1,
+              queueIndexRef.current + 3,
+            );
+            if (upcoming.length > 0) {
+              prefetchUpcomingTracks(upcoming, (t) => getStreamUrl(t));
+            }
+          }
 
           // Spotify 75% (0x4b/100) track completion threshold: pre-warm next track into browser HTTP media cache
           if (dur > 15 && cur / dur >= 0.75) {
@@ -1596,6 +1656,7 @@ export const PlayerProvider: React.FC<{ children: React.ReactNode }> = ({ childr
               try {
                 if (!prefetchAudioRef.current) {
                   const pa = new Audio();
+                  pa.crossOrigin = 'anonymous';
                   pa.preload = 'auto';
                   pa.muted = true;
                   pa.volume = 0;
@@ -1685,6 +1746,8 @@ export const PlayerProvider: React.FC<{ children: React.ReactNode }> = ({ childr
         if (activeDeckRef.current === deckId) {
           isTransitioningRef.current = false;
           isRetryingRef.current = false;
+          lastProgressWallRef.current = Date.now();
+          lastWatchdogTimeRef.current = deck.currentTime || 0;
           if (retryTimerRef.current) {
             clearTimeout(retryTimerRef.current);
             retryTimerRef.current = null;
@@ -1694,15 +1757,25 @@ export const PlayerProvider: React.FC<{ children: React.ReactNode }> = ({ childr
           setAudioError(null);
           retryCountRef.current = 0;
           resumeAudioContextIfNeeded();
-          window.dispatchEvent(new CustomEvent('audiohub:playback-healthy'));
+          if (wasRecoveringRef.current) {
+            wasRecoveringRef.current = false;
+            window.dispatchEvent(new CustomEvent('audiohub:playback-healthy'));
+          }
           if ('mediaSession' in navigator) {
             navigator.mediaSession.playbackState = 'playing';
           }
-        }
-      });
-      deck.addEventListener('timeupdate', () => {
-        if (activeDeckRef.current === deckId && deck.currentTime > 0) {
-          window.dispatchEvent(new CustomEvent('audiohub:playback-healthy'));
+
+          // Background-cache the active track into rolling local cache if playing from network
+          const activeTrack = currentTrackRef.current;
+          if (
+            activeTrack &&
+            bgCacheTrackIdRef.current !== activeTrack.id &&
+            deck.src &&
+            !deck.src.startsWith('blob:')
+          ) {
+            bgCacheTrackIdRef.current = activeTrack.id;
+            void cacheTrackAudio(activeTrack.id, getStreamUrl(activeTrack));
+          }
         }
       });
 
@@ -1757,9 +1830,8 @@ export const PlayerProvider: React.FC<{ children: React.ReactNode }> = ({ childr
             retryCountRef.current = attempt;
             pendingSeekTimeRef.current = savedPosition;
             isRetryingRef.current = true;
+            wasRecoveringRef.current = true;
             setIsBuffering(true);
-    isBufferingRef.current = true;
-    isRetryingRef.current = false;
             isBufferingRef.current = true;
 
             const delay = retryBackoffDelays[attempt - 1] || 3000;
@@ -1773,13 +1845,24 @@ export const PlayerProvider: React.FC<{ children: React.ReactNode }> = ({ childr
             );
 
             if (retryTimerRef.current) clearTimeout(retryTimerRef.current);
-            retryTimerRef.current = setTimeout(() => {
+            retryTimerRef.current = setTimeout(async () => {
               retryTimerRef.current = null;
               if (activeDeckRef.current === deckId && currentTrackRef.current?.id === track.id) {
-                deck.src = getStreamUrl(track, {
-                  retry: retryCountRef.current,
-                  t: Date.now(),
-                });
+                let recoveredBlobUrl: string | null = null;
+                try {
+                  recoveredBlobUrl = await getCachedAudioBlobUrl(track.id);
+                } catch {}
+                if (recoveredBlobUrl) {
+                  if (activeBlobUrlRef.current) URL.revokeObjectURL(activeBlobUrlRef.current);
+                  activeBlobUrlRef.current = recoveredBlobUrl;
+                  deck.src = recoveredBlobUrl;
+                } else {
+                  const isHardMediaError = mediaError && mediaError.code === 2;
+                  deck.src = getStreamUrl(
+                    track,
+                    isHardMediaError ? { retry: retryCountRef.current } : undefined,
+                  );
+                }
                 deck.load();
                 deck
                   .play()
@@ -1789,6 +1872,7 @@ export const PlayerProvider: React.FC<{ children: React.ReactNode }> = ({ childr
                     }
                   })
                   .catch((err) => {
+                    isRetryingRef.current = false;
                     playbackLogger.log(
                       'warn',
                       'playback',
@@ -1861,15 +1945,42 @@ export const PlayerProvider: React.FC<{ children: React.ReactNode }> = ({ childr
     }
 
     const handleBeforeUnload = () => savePlaybackSession(true);
+    const recoverIfStalled = (reason: string) => {
+      const deck = getActiveDeck();
+      const track = currentTrackRef.current;
+      if (!deck || !track || !isPlayingRef.current) return;
+      if (deck.ended) return;
+      if (deck.paused || deck.readyState < 2 || isBufferingRef.current || isRetryingRef.current) {
+        playbackLogger.log('info', 'network', `${reason} — checking stream health...`);
+        if (retryTimerRef.current) {
+          clearTimeout(retryTimerRef.current);
+          retryTimerRef.current = null;
+        }
+        if (deck.readyState >= 2 && deck.src) {
+          safePlayDeck(deck, track);
+        } else {
+          retryCountRef.current = 0;
+          retryCurrentTrack();
+        }
+      }
+    };
     const handleVisibilityChange = () => {
       if (document.visibilityState === 'hidden') {
         savePlaybackSession(true);
+      } else if (document.visibilityState === 'visible') {
+        recoverIfStalled('App foregrounded');
       }
     };
     const handleOnline = () => {
       playbackLogger.log('info', 'network', 'Network restored. Re-syncing audio stream...');
       const track = currentTrackRef.current;
-      if (track && (isRetryingRef.current || isBufferingRef.current || pendingSeekTimeRef.current > 0)) {
+      if (
+        track &&
+        (isRetryingRef.current ||
+          isBufferingRef.current ||
+          pendingSeekTimeRef.current > 0 ||
+          isPlayingRef.current)
+      ) {
         if (retryTimerRef.current) {
           clearTimeout(retryTimerRef.current);
           retryTimerRef.current = null;
@@ -1878,11 +1989,16 @@ export const PlayerProvider: React.FC<{ children: React.ReactNode }> = ({ childr
         retryCurrentTrack();
       }
     };
+    const handleConnectionChange = () => {
+      recoverIfStalled('Network interface changed');
+    };
 
     window.addEventListener('beforeunload', handleBeforeUnload);
     window.addEventListener('pagehide', handleBeforeUnload);
     document.addEventListener('visibilitychange', handleVisibilityChange);
     window.addEventListener('online', handleOnline);
+    const navConn = (navigator as any).connection;
+    navConn?.addEventListener?.('change', handleConnectionChange);
 
     refreshStorageStats();
 
@@ -1891,8 +2007,13 @@ export const PlayerProvider: React.FC<{ children: React.ReactNode }> = ({ childr
       window.removeEventListener('pagehide', handleBeforeUnload);
       document.removeEventListener('visibilitychange', handleVisibilityChange);
       window.removeEventListener('online', handleOnline);
+      navConn?.removeEventListener?.('change', handleConnectionChange);
       if (crossfadeTimerRef.current) clearInterval(crossfadeTimerRef.current);
       if (retryTimerRef.current) clearTimeout(retryTimerRef.current);
+      if (activeBlobUrlRef.current) {
+        URL.revokeObjectURL(activeBlobUrlRef.current);
+        activeBlobUrlRef.current = null;
+      }
       deckA.pause();
       deckA.src = '';
       deckB.pause();
@@ -2000,9 +2121,12 @@ export const PlayerProvider: React.FC<{ children: React.ReactNode }> = ({ childr
     }
   }, [queue, queueIndex]);
 
-  // Playback Stall & Desync Watchdog: ensures UI never gets stuck showing "Playing" while audio is paused/stalled at 0:00
+  // Playback Stall & Silent-Drop Watchdog: detects BOTH unexpected pauses AND silent cellular/TCP freezes
   useEffect(() => {
     if (!isPlaying || isCastConnected) return;
+
+    lastProgressWallRef.current = Date.now();
+    lastWatchdogTimeRef.current = getActiveDeck()?.currentTime || 0;
 
     const watchdog = setInterval(() => {
       const deck = getActiveDeck();
@@ -2017,20 +2141,45 @@ export const PlayerProvider: React.FC<{ children: React.ReactNode }> = ({ childr
         return;
       }
 
+      const now = Date.now();
+      const cur = deck.currentTime || 0;
+      if (Math.abs(cur - lastWatchdogTimeRef.current) >= 0.1) {
+        lastWatchdogTimeRef.current = cur;
+        lastProgressWallRef.current = now;
+        return;
+      }
+
       // 2. If UI thinks we are playing, but the active <audio> deck is paused and not currently retrying
       if (deck.paused && !isRetryingRef.current) {
         if (deck.readyState >= 2) {
           isTransitioningRef.current = false;
           safePlayDeck(deck, track);
         } else if (
-          Date.now() - trackStartTimeRef.current > 8000 &&
+          now - trackStartTimeRef.current > 6000 &&
           retryCountRef.current < maxPlaybackRetries
         ) {
           isTransitioningRef.current = false;
+          wasRecoveringRef.current = true;
+          retryCurrentTrack();
+        }
+        return;
+      }
+
+      // 3. Silent network stall: deck.paused is false, yet currentTime hasn't moved for >= 4000ms
+      const stalledMs = now - lastProgressWallRef.current;
+      if (!deck.paused && !isRetryingRef.current && stalledMs >= 4000) {
+        if (navigator.onLine && retryCountRef.current < maxPlaybackRetries) {
+          playbackLogger.log(
+            'warn',
+            'stream',
+            `Silent stall detected at ${formatTime(cur)} (${Math.round(stalledMs)}ms). Recovering...`,
+          );
+          lastProgressWallRef.current = now;
+          wasRecoveringRef.current = true;
           retryCurrentTrack();
         }
       }
-    }, 2500);
+    }, 1500);
 
     return () => clearInterval(watchdog);
   }, [isPlaying, isCastConnected, getActiveDeck]);
@@ -2273,6 +2422,10 @@ export const PlayerProvider: React.FC<{ children: React.ReactNode }> = ({ childr
       }
 
       // Synchronous audio assignment & playback on primary deck (immune to autoplay policy drops on mobile)
+      if (activeBlobUrlRef.current) {
+        URL.revokeObjectURL(activeBlobUrlRef.current);
+        activeBlobUrlRef.current = null;
+      }
       currentDeck.dataset.trackId = track.id;
       currentDeck.src = getStreamUrl(track);
       currentDeck.volume = isMuted ? 0 : volumeRef.current;
@@ -2280,38 +2433,37 @@ export const PlayerProvider: React.FC<{ children: React.ReactNode }> = ({ childr
       currentDeck.load();
       safePlayDeck(currentDeck, track);
 
-      // Background offline blob check without blocking synchronous .play()
-      getDownloadedBlob(track.id)
-        .then((offlineBlob) => {
+      // Background offline / rolling audio cache check without blocking synchronous .play()
+      (async () => {
+        try {
+          const offlineBlob = await getDownloadedBlob(track.id);
+          const localBlobUrl = offlineBlob
+            ? URL.createObjectURL(offlineBlob)
+            : await getCachedAudioBlobUrl(track.id);
           if (
-            offlineBlob &&
+            localBlobUrl &&
             currentTrackRef.current?.id === track.id &&
             currentDeck.src.includes('/stream/')
           ) {
             const cur = currentDeck.currentTime;
-            currentDeck.src = URL.createObjectURL(offlineBlob);
+            if (activeBlobUrlRef.current) {
+              URL.revokeObjectURL(activeBlobUrlRef.current);
+            }
+            activeBlobUrlRef.current = localBlobUrl;
+            currentDeck.src = localBlobUrl;
             currentDeck.currentTime = cur;
-            currentDeck.play().catch(() => {});
+            safePlayDeck(currentDeck, track);
+            playbackLogger.log(
+              'success',
+              'cache',
+              `Switched to instant local cache for "${track.title}"`,
+            );
+          } else if (localBlobUrl) {
+            URL.revokeObjectURL(localBlobUrl);
           }
-        })
-        .catch(() => {});
+        } catch {}
+      })();
     }
-
-    // Ensure metadata on backend
-    fetch('/api/v1/tracks/ensure', {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({
-        id: track.id,
-        title: track.title,
-        artist: track.artist,
-        album: track.album,
-        duration_seconds: track.duration_seconds,
-        cover_url: track.cover_url,
-        source_type: track.source_type,
-        source_id: track.source_id,
-      }),
-    }).catch(() => {});
 
     // Save playback session snapshot
     pendingSeekTimeRef.current = 0;
@@ -2368,6 +2520,7 @@ export const PlayerProvider: React.FC<{ children: React.ReactNode }> = ({ childr
     pendingSeekTimeRef.current = savedPosition;
     retryCountRef.current = Math.min(retryCountRef.current + 1, maxPlaybackRetries);
     isRetryingRef.current = true;
+    wasRecoveringRef.current = true;
     setIsBuffering(true);
     isBufferingRef.current = true;
 
@@ -2377,25 +2530,54 @@ export const PlayerProvider: React.FC<{ children: React.ReactNode }> = ({ childr
       `Re-syncing stream for "${track.title}" at ${formatTime(savedPosition)} (attempt ${retryCountRef.current})`,
     );
 
-    activeDeck.src = getStreamUrl(track, { retry: retryCountRef.current, t: Date.now() });
-    activeDeck.load();
-    activeDeck
-      .play()
-      .then(() => {
-        if (pendingSeekTimeRef.current > 0) {
-          activeDeck.currentTime = pendingSeekTimeRef.current;
-        }
+    void (async () => {
+      let localBlobUrl: string | null = null;
+      try {
+        const offlineBlob = await getDownloadedBlob(track.id);
+        localBlobUrl = offlineBlob
+          ? URL.createObjectURL(offlineBlob)
+          : await getCachedAudioBlobUrl(track.id);
+      } catch {}
+
+      if (currentTrackRef.current?.id !== track.id) {
+        if (localBlobUrl) URL.revokeObjectURL(localBlobUrl);
         isRetryingRef.current = false;
-        setIsBuffering(false);
-        isBufferingRef.current = false;
-      })
-      .catch((err) => {
-        playbackLogger.log(
-          'warn',
-          'playback',
-          `Manual/automatic retry failed: ${err?.message || err}`,
+        return;
+      }
+
+      if (localBlobUrl) {
+        if (activeBlobUrlRef.current) URL.revokeObjectURL(activeBlobUrlRef.current);
+        activeBlobUrlRef.current = localBlobUrl;
+        activeDeck.src = localBlobUrl;
+      } else {
+        // Keep clean URL on first attempt so browser Range resume preserves already-buffered bytes;
+        // only force-refresh upstream CDN extraction on repeated retries.
+        activeDeck.src = getStreamUrl(
+          track,
+          retryCountRef.current >= 2 ? { retry: retryCountRef.current } : undefined,
         );
-      });
+      }
+      activeDeck.load();
+      activeDeck
+        .play()
+        .then(() => {
+          if (pendingSeekTimeRef.current > 0) {
+            activeDeck.currentTime = pendingSeekTimeRef.current;
+          }
+          isRetryingRef.current = false;
+          setIsBuffering(false);
+          isBufferingRef.current = false;
+        })
+        .catch((err) => {
+          isRetryingRef.current = false;
+          safePlayDeck(activeDeck, track);
+          playbackLogger.log(
+            'warn',
+            'playback',
+            `Manual/automatic retry warning: ${err?.message || err}`,
+          );
+        });
+    })();
   };
 
   const togglePlay = () => {

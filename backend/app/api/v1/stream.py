@@ -3,13 +3,14 @@ import json
 import asyncio
 import logging
 from typing import Optional, List, Dict, Any
-from fastapi import APIRouter, Depends, Request, Response, HTTPException, Header, Query
+from fastapi import APIRouter, BackgroundTasks, Depends, Request, Response, HTTPException, Header, Query
 from pydantic import BaseModel
 from sqlalchemy.orm import Session
 
-from ...database import get_db, SessionLocal
+from ... import database as app_db
+from ...database import get_db
 from ...models import Track, ListeningHistory, User, UserActivityLog, utc_now
-from ...services.audio_streamer import audio_streamer
+from ...services.audio_streamer import audio_streamer, guess_audio_mime
 from ...services.diagnostic_logger import diagnostic_logger
 
 logger = logging.getLogger(__name__)
@@ -57,7 +58,7 @@ async def prefetch_queue_tracks(
 
     ids = [t["id"] for t in data.tracks if t.get("id")] if data.tracks else (data.track_ids or [])
     if ids:
-        asyncio.create_task(audio_streamer.prefetch_tracks(ids[:3], SessionLocal))
+        asyncio.create_task(audio_streamer.prefetch_tracks(ids[:3], app_db.SessionLocal))
     return {"status": "prefetching", "count": len(ids[:3]) if ids else 0}
 
 @router.get("/{track_id}/info")
@@ -119,6 +120,7 @@ async def get_track_audio_info(
 async def stream_audio(
     track_id: str,
     request: Request,
+    background_tasks: BackgroundTasks,
     title: Optional[str] = None,
     artist: Optional[str] = None,
     album: Optional[str] = None,
@@ -193,14 +195,15 @@ async def stream_audio(
             file_size = os.path.getsize(track.local_path)
         content_length = str(file_size) if file_size > 0 else "5242880"
 
-        # Determine container type (YouTube & Deezer CDN streams are audio/mp4 AAC)
-        is_mp4 = True
+        # Determine accurate MIME container type
         if track.local_path:
-            is_mp4 = any(track.local_path.lower().endswith(x) for x in [".m4a", ".mp4", ".aac"])
+            mime_type = guess_audio_mime(track.local_path)
         elif getattr(track, "source_type", None) == "local":
-            is_mp4 = False
+            mime_type = "audio/mpeg"
+        else:
+            mime_type = "audio/mp4"
 
-        mime_type = "audio/mp4" if is_mp4 else "audio/mpeg"
+        is_mp4 = any(x in mime_type.lower() for x in ["mp4", "m4a", "aac"])
         dlna_pn = "AAC_ISO" if is_mp4 else "MP3"
 
         return Response(
@@ -214,16 +217,16 @@ async def stream_audio(
             }
         )
 
-    range_header = request.headers.get("Range", "")
-    is_initial_start = (not range_header or range_header.startswith("bytes=0-"))
+    range_header = (request.headers.get("Range") or "").strip()
+    # Skip Safari/iOS 2-byte initial probe ("bytes=0-1") so we don't double-log or block stream start
+    is_probe_range = range_header == "bytes=0-1"
+    is_initial_start = (not range_header or range_header.startswith("bytes=0-")) and not is_probe_range
 
-    # If this is the start of a song, log user activity & listening history
+    # Offload stream activity & listening history writes to BackgroundTasks so stream TTFB is never blocked
     if is_initial_start:
-        user = None
         client_ip = request.client.host if request.client else "unknown"
         user_agent = request.headers.get("user-agent", "unknown")[:250]
 
-        # 1. Resolve effective user ID from query param, header, or bearer token
         effective_id = user_id or token or x_user_id
         if not effective_id:
             effective_id = request.query_params.get("user_id") or request.query_params.get("token")
@@ -236,60 +239,63 @@ async def stream_audio(
         if not effective_id:
             effective_id = request.cookies.get("audiohub_user_id") or request.cookies.get("user_id")
 
-        if effective_id:
-            user = db.query(User).filter(User.id == effective_id, User.is_active == True).first()
+        track_id_val = track.id
+        track_artist_val = track.artist
+        track_title_val = track.title
 
-        # 2. Smart fallback for Cast/DLNA devices or legacy WebViews missing query param
-        if not user:
-            # Check users with recently saved playback state matching this track
-            active_users = db.query(User).filter(User.last_playback_state.isnot(None)).all()
-            for u in active_users:
-                try:
-                    state = json.loads(u.last_playback_state)
-                    cur_t = state.get("current_track") or {}
-                    if cur_t.get("id") == track.id:
-                        user = u
-                        break
-                except Exception:
-                    pass
+        def _record_stream_activity():
+            bg_db = app_db.SessionLocal()
+            try:
+                t_row = bg_db.query(Track).filter(Track.id == track_id_val).first()
+                user = None
+                if effective_id:
+                    user = bg_db.query(User).filter(User.id == effective_id, User.is_active == True).first()
+                if not user:
+                    active_users = bg_db.query(User).filter(User.last_playback_state.isnot(None)).all()
+                    for u in active_users:
+                        try:
+                            state = json.loads(u.last_playback_state)
+                            cur_t = state.get("current_track") or {}
+                            if cur_t.get("id") == track_id_val:
+                                user = u
+                                break
+                        except Exception:
+                            pass
+                if not user and client_ip and client_ip != "unknown":
+                    recent_act = bg_db.query(UserActivityLog).filter(
+                        UserActivityLog.ip_address == client_ip,
+                        UserActivityLog.user_id.isnot(None),
+                        UserActivityLog.action != "stream"
+                    ).order_by(UserActivityLog.created_at.desc()).first()
+                    if recent_act and recent_act.user_id:
+                        user = bg_db.query(User).filter(User.id == recent_act.user_id, User.is_active == True).first()
 
-        if not user and client_ip and client_ip != "unknown":
-            # Match against recent authenticated activity from the same client IP
-            recent_act = db.query(UserActivityLog).filter(
-                UserActivityLog.ip_address == client_ip,
-                UserActivityLog.user_id.isnot(None),
-                UserActivityLog.action != "stream"
-            ).order_by(UserActivityLog.created_at.desc()).first()
-            if recent_act and recent_act.user_id:
-                user = db.query(User).filter(User.id == recent_act.user_id, User.is_active == True).first()
-
-        try:
-            track.play_count = (track.play_count or 0) + 1
-            track.last_played_at = utc_now()
-
-            if user:
-                db.add(ListeningHistory(
-                    user_id=user.id,
-                    track_id=track.id,
-                    played_at=utc_now()
+                if t_row:
+                    t_row.play_count = (t_row.play_count or 0) + 1
+                    t_row.last_played_at = utc_now()
+                if user:
+                    bg_db.add(ListeningHistory(
+                        user_id=user.id,
+                        track_id=track_id_val,
+                        played_at=utc_now()
+                    ))
+                username_display = (user.display_name or user.username or user.email or user.id) if user else "Anonymous"
+                bg_db.add(UserActivityLog(
+                    user_id=user.id if user else None,
+                    username=username_display,
+                    action="stream",
+                    details=f"{track_artist_val} - {track_title_val}",
+                    ip_address=client_ip,
+                    user_agent=user_agent
                 ))
+                bg_db.commit()
+            except Exception as e:
+                logger.warning(f"Could not record stream activity: {e}")
+                bg_db.rollback()
+            finally:
+                bg_db.close()
 
-            # Clearly identify user in activity log
-            username_display = "Anonymous"
-            if user:
-                username_display = user.display_name or user.username or user.email or user.id
-
-            db.add(UserActivityLog(
-                user_id=user.id if user else None,
-                username=username_display,
-                action="stream",
-                details=f"{track.artist} - {track.title}",
-                ip_address=client_ip,
-                user_agent=user_agent
-            ))
-            db.commit()
-        except Exception as e:
-            logger.warning(f"Could not record stream activity: {e}")
+        background_tasks.add_task(_record_stream_activity)
 
     try:
         return await audio_streamer.stream_track(track, request, db, force_refresh=bool(force_refresh or retry))

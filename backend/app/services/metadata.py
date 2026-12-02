@@ -1,14 +1,100 @@
 import asyncio
+import difflib
 import httpx
 import logging
+import math
+import re
+import unicodedata
 import urllib.parse
 from typing import List, Dict, Any, Optional
 
 from .http_client import get_http_client
-from .yt_client import get_ytmusic
+from .yt_client import get_ytmusic, run_ytm
 from .cache_service import cache_service
 
 logger = logging.getLogger(__name__)
+
+
+def _strip_accents(text: str) -> str:
+    nfkd = unicodedata.normalize("NFKD", text or "")
+    return "".join(ch for ch in nfkd if not unicodedata.combining(ch))
+
+
+def _normalize_artist_text(text: str) -> str:
+    cleaned = _strip_accents(text).lower().strip()
+    cleaned = re.sub(r"[^\w\s]", " ", cleaned)
+    return re.sub(r"\s+", " ", cleaned).strip()
+
+
+def _phonetic_norm(text: str) -> str:
+    s = _normalize_artist_text(text)
+    s = s.replace("ph", "f").replace("ck", "k").replace("qu", "kw")
+    s = re.sub(r"c([iey])", r"s\1", s)
+    s = s.replace("c", "k").replace("z", "s").replace("y", "i")
+    s = re.sub(r"(.)\1+", r"\1", s)
+    return s
+
+
+def _artist_name_similarity(query: str, candidate_name: str) -> float:
+    nq = _normalize_artist_text(query)
+    nn = _normalize_artist_text(candidate_name)
+    if not nq or not nn:
+        return 0.0
+    if nn == nq:
+        return 1.0
+    if nn.startswith(nq) or nq in nn.split():
+        return 0.92
+    raw_ratio = difflib.SequenceMatcher(None, nq, nn).ratio()
+    pq = _phonetic_norm(nq)
+    pn = _phonetic_norm(nn)
+    phon_ratio = difflib.SequenceMatcher(None, pq, pn).ratio() if (pq and pn) else 0.0
+    # Slightly discount phonetic-only matches so exact/diacritic matches still beat them at equal popularity
+    return max(raw_ratio, phon_ratio * 0.92)
+
+
+def rank_artists(artists: List[Dict[str, Any]], query: str) -> List[Dict[str, Any]]:
+    """
+    Deduplicate artists by normalized name (preserving highest fan_count/cover) and sort by a
+    blended relevance + log10(popularity) score so globally famous fuzzy matches (e.g. Anastacia
+    for 'Anastasia') outrank obscure exact-name collisions while exact popular artists still win.
+    """
+    if not artists:
+        return []
+
+    seen: Dict[str, Dict[str, Any]] = {}
+    for a in artists:
+        norm_name = _normalize_artist_text(a.get("name", ""))
+        if not norm_name:
+            continue
+        existing = seen.get(norm_name)
+        if not existing:
+            seen[norm_name] = dict(a)
+        else:
+            if (a.get("fan_count", 0) or 0) > (existing.get("fan_count", 0) or 0):
+                merged = dict(a)
+                if not merged.get("picture_url") and existing.get("picture_url"):
+                    merged["picture_url"] = existing["picture_url"]
+                seen[norm_name] = merged
+            elif not existing.get("picture_url") and a.get("picture_url"):
+                existing["picture_url"] = a["picture_url"]
+
+    nq = _normalize_artist_text(query)
+
+    def _score(a: Dict[str, Any]) -> float:
+        name = a.get("name", "")
+        nn = _normalize_artist_text(name)
+        sim = _artist_name_similarity(nq, nn)
+        fan_count = max(int(a.get("fan_count", 0) or 0), 0)
+        pop = math.log10(fan_count + 1)
+        if sim < 0.55:
+            return sim * 5.0 + pop * 0.3
+        exact_pop_bonus = 1.0 if (nn == nq and fan_count >= 5000) else 0.0
+        return (sim * 10.0) + (pop * 2.5) + exact_pop_bonus
+
+    ranked = list(seen.values())
+    ranked.sort(key=_score, reverse=True)
+    return ranked
+
 
 class MetadataService:
     def __init__(self):
@@ -19,7 +105,7 @@ class MetadataService:
 
     async def search(self, query: str, limit: int = 20, include_yt: bool = False) -> Dict[str, Any]:
         """
-        Unified search for Songs, Artists, and Albums.
+        Unified concurrent search for Songs, Artists, Albums, and Playlists.
         """
         results = {
             "tracks": [],
@@ -30,15 +116,13 @@ class MetadataService:
 
         # Intercept YouTube playlist URLs directly
         if "youtube.com" in query or "youtu.be" in query:
-            import re
             pl_match = re.search(r'[?&]list=([a-zA-Z0-9_-]+)', query)
             if pl_match:
                 pl_id = pl_match.group(1)
                 clean_pl_id = pl_id.replace("VL", "") if pl_id.startswith("VL") else pl_id
-                ytm = self._get_ytmusic()
-                if ytm:
-                    try:
-                        pl_info = ytm.get_playlist(clean_pl_id, limit=5)
+                try:
+                    pl_info = await run_ytm("get_playlist", clean_pl_id, limit=5, timeout=6.0)
+                    if pl_info:
                         thumbnails = pl_info.get("thumbnails", [])
                         cover = thumbnails[-1]["url"] if thumbnails else ""
                         author = pl_info.get("author") or "YouTube"
@@ -55,8 +139,8 @@ class MetadataService:
                             "track_count": pl_info.get("trackCount") or len(pl_info.get("tracks", [])),
                             "is_chart": False
                         })
-                    except Exception as e:
-                        logger.warning(f"Direct YouTube playlist resolution failed: {e}")
+                except Exception as e:
+                    logger.warning(f"Direct YouTube playlist resolution failed: {e}")
 
         # Intercept Spotify URLs (tracks, albums, playlists) and resolve title/artist
         if "spotify.com" in query:
@@ -68,7 +152,7 @@ class MetadataService:
                             clean_url = part
                             break
                 client = get_http_client()
-                oembed_resp = await client.get(f"https://open.spotify.com/oembed?url={clean_url}")
+                oembed_resp = await client.get("https://open.spotify.com/oembed", params={"url": clean_url}, timeout=4.0)
                 if oembed_resp.status_code == 200:
                     oembed_data = oembed_resp.json()
                     title = oembed_data.get("title", "")
@@ -77,78 +161,116 @@ class MetadataService:
             except Exception as e:
                 logger.warning(f"Spotify link resolution failed: {e}")
 
-        # 1. Search YouTube Music for tracks (great for remixes, singles, TikTok)
-        ytm = self._get_ytmusic()
-        if ytm:
+        client = get_http_client()
+
+        async def _search_yt_songs():
             try:
-                yt_results = ytm.search(query, filter="songs", limit=limit)
-                for item in yt_results:
-                    video_id = item.get("videoId")
-                    if not video_id:
-                        continue
-                    thumbnails = item.get("thumbnails", [])
-                    cover_url = thumbnails[-1]["url"] if thumbnails else ""
-                    artists = item.get("artists", [])
-                    artist_name = ", ".join([a["name"] for a in artists if "name" in a]) or "Unknown Artist"
-
-                    duration_seconds = item.get("duration_seconds", 0)
-                    if not duration_seconds and "duration" in item:
-                        parts = str(item["duration"]).split(":")
-                        if len(parts) == 2:
-                            duration_seconds = int(parts[0]) * 60 + int(parts[1])
-                        elif len(parts) == 3:
-                            duration_seconds = int(parts[0]) * 3600 + int(parts[1]) * 60 + int(parts[2])
-
-                    album_info = item.get("album")
-                    album_name = album_info.get("name") if isinstance(album_info, dict) else (album_info or "")
-
-                    results["tracks"].append({
-                        "id": f"yt_{video_id}",
-                        "title": item.get("title", "Unknown Title"),
-                        "artist": artist_name,
-                        "album": album_name,
-                        "duration_seconds": duration_seconds,
-                        "cover_url": cover_url,
-                        "source_type": "youtube",
-                        "source_id": video_id
-                    })
+                return await run_ytm("search", query, filter="songs", limit=limit, timeout=5.5) or []
             except Exception as e:
                 logger.warning(f"YTMusic search tracks failed: {e}")
+                return []
 
-        # 2. Search Deezer for Artists, Albums, and additional studio tracks concurrently
-        try:
-            client = get_http_client()
-            artist_task = client.get(f"https://api.deezer.com/search/artist?q={query}&limit=6")
-            album_task = client.get(f"https://api.deezer.com/search/album?q={query}&limit=8")
+        async def _search_dz_artists():
+            return await client.get("https://api.deezer.com/search/artist", params={"q": query, "limit": 20}, timeout=5.0)
 
-            resps = await asyncio.gather(artist_task, album_task, return_exceptions=True)
-            artist_resp, album_resp = resps[0], resps[1]
+        async def _search_dz_albums():
+            return await client.get("https://api.deezer.com/search/album", params={"q": query, "limit": 8}, timeout=5.0)
 
-            if not isinstance(artist_resp, Exception) and artist_resp.status_code == 200:
-                for a in artist_resp.json().get("data", []):
-                    results["artists"].append({
-                        "id": f"dz_artist_{a['id']}",
-                        "artist_id": str(a["id"]),
-                        "name": a.get("name", "Unknown Artist"),
-                        "picture_url": a.get("picture_xl") or a.get("picture_big") or a.get("picture_medium"),
-                        "fan_count": a.get("nb_fan", 0),
-                    })
+        async def _search_yt_artists():
+            if not include_yt:
+                return []
+            try:
+                return await run_ytm("search", query, filter="artists", limit=8, timeout=5.5) or []
+            except Exception as e:
+                logger.warning(f"YTMusic search artists failed: {e}")
+                return []
 
-            if not isinstance(album_resp, Exception) and album_resp.status_code == 200:
-                for alb in album_resp.json().get("data", []):
-                    results["albums"].append({
-                        "id": f"dz_album_{alb['id']}",
-                        "album_id": str(alb["id"]),
-                        "title": alb.get("title", "Unknown Album"),
-                        "artist": alb.get("artist", {}).get("name", "Unknown Artist"),
-                        "cover_url": alb.get("cover_xl") or alb.get("cover_big") or alb.get("cover_medium"),
-                        "release_date": alb.get("release_date", ""),
-                        "track_count": alb.get("nb_tracks", 0),
-                    })
+        async def _search_yt_playlists():
+            if not include_yt:
+                return []
+            try:
+                return await run_ytm("search", query, filter="playlists", limit=12, timeout=5.5) or []
+            except Exception as e:
+                logger.warning(f"YTMusic search playlists failed: {e}")
+                return []
 
-            # Supplementary tracks if needed
-            if len(results["tracks"]) < 5:
-                track_resp = await client.get(f"https://api.deezer.com/search/track?q={query}&limit={limit}")
+        (
+            yt_songs_res,
+            dz_artist_resp,
+            dz_album_resp,
+            playlists_res,
+            yt_artists_res,
+            yt_playlists_res,
+        ) = await asyncio.gather(
+            _search_yt_songs(),
+            _search_dz_artists(),
+            _search_dz_albums(),
+            self.search_playlists(query=query, limit=10),
+            _search_yt_artists(),
+            _search_yt_playlists(),
+            return_exceptions=True,
+        )
+
+        # 1. Process YTMusic songs
+        if not isinstance(yt_songs_res, Exception) and yt_songs_res:
+            for item in yt_songs_res:
+                video_id = item.get("videoId")
+                if not video_id:
+                    continue
+                thumbnails = item.get("thumbnails", [])
+                cover_url = thumbnails[-1]["url"] if thumbnails else ""
+                artists = item.get("artists", [])
+                artist_name = ", ".join([a["name"] for a in artists if "name" in a]) or "Unknown Artist"
+
+                duration_seconds = item.get("duration_seconds", 0)
+                if not duration_seconds and "duration" in item:
+                    parts = str(item["duration"]).split(":")
+                    if len(parts) == 2:
+                        duration_seconds = int(parts[0]) * 60 + int(parts[1])
+                    elif len(parts) == 3:
+                        duration_seconds = int(parts[0]) * 3600 + int(parts[1]) * 60 + int(parts[2])
+
+                album_info = item.get("album")
+                album_name = album_info.get("name") if isinstance(album_info, dict) else (album_info or "")
+
+                results["tracks"].append({
+                    "id": f"yt_{video_id}",
+                    "title": item.get("title", "Unknown Title"),
+                    "artist": artist_name,
+                    "album": album_name,
+                    "duration_seconds": duration_seconds,
+                    "cover_url": cover_url,
+                    "source_type": "youtube",
+                    "source_id": video_id
+                })
+
+        # 2. Process Deezer Artists & Albums
+        if not isinstance(dz_artist_resp, Exception) and dz_artist_resp.status_code == 200:
+            for a in dz_artist_resp.json().get("data", []):
+                results["artists"].append({
+                    "id": f"dz_artist_{a['id']}",
+                    "artist_id": str(a["id"]),
+                    "name": a.get("name", "Unknown Artist"),
+                    "picture_url": a.get("picture_xl") or a.get("picture_big") or a.get("picture_medium"),
+                    "fan_count": a.get("nb_fan", 0),
+                })
+
+        if not isinstance(dz_album_resp, Exception) and dz_album_resp.status_code == 200:
+            for alb in dz_album_resp.json().get("data", []):
+                results["albums"].append({
+                    "id": f"dz_album_{alb['id']}",
+                    "album_id": str(alb["id"]),
+                    "title": alb.get("title", "Unknown Album"),
+                    "artist": alb.get("artist", {}).get("name", "Unknown Artist"),
+                    "cover_url": alb.get("cover_xl") or alb.get("cover_big") or alb.get("cover_medium"),
+                    "release_date": alb.get("release_date", ""),
+                    "track_count": alb.get("nb_tracks", 0),
+                })
+
+        # Supplementary Deezer tracks if YTMusic returned fewer than 5
+        if len(results["tracks"]) < 5:
+            try:
+                track_resp = await client.get("https://api.deezer.com/search/track", params={"q": query, "limit": limit}, timeout=5.0)
                 if track_resp.status_code == 200:
                     for item in track_resp.json().get("data", []):
                         title = item.get("title", "")
@@ -165,86 +287,58 @@ class MetadataService:
                             "source_type": "deezer",
                             "source_id": str(item["id"])
                         })
-        except Exception as e:
-            logger.warning(f"Deezer search failed: {e}")
-
-        # 3. Search curated playlists and charts
-        try:
-            results["playlists"] = await self.search_playlists(query=query, limit=10)
-        except Exception as e:
-            logger.warning(f"Playlist search failed: {e}")
-
-        # 4. Search YouTube for Playlists and Channel Artists if include_yt is enabled
-        if include_yt and ytm:
-            try:
-                yt_playlists = ytm.search(query, filter="playlists", limit=12)
-                for item in yt_playlists:
-                    browse_id = item.get("browseId") or ""
-                    pl_id = browse_id.replace("VL", "") if browse_id.startswith("VL") else browse_id
-                    if not pl_id or any(p.get("source_id") == f"yt_playlist_{pl_id}" for p in results["playlists"]):
-                        continue
-                    thumbnails = item.get("thumbnails", [])
-                    cover = thumbnails[-1]["url"] if thumbnails else ""
-                    author = item.get("author") or "YouTube"
-                    if isinstance(author, dict):
-                        author = author.get("name", "YouTube")
-                    results["playlists"].append({
-                        "id": f"yt_playlist_{pl_id}",
-                        "source_id": f"yt_playlist_{pl_id}",
-                        "source_type": "youtube",
-                        "title": item.get("title", "YouTube Playlist"),
-                        "description": f"YouTube Playlist by {author}",
-                        "cover_url": cover,
-                        "curator": str(author),
-                        "track_count": item.get("itemCount") or 0,
-                        "is_chart": False
-                    })
             except Exception as e:
-                logger.warning(f"YTMusic search playlists failed: {e}")
+                logger.warning(f"Deezer supplementary track search failed: {e}")
 
-            try:
-                yt_artists = ytm.search(query, filter="artists", limit=6)
-                for a in yt_artists:
-                    browse_id = a.get("browseId")
-                    if not browse_id:
-                        continue
-                    thumbnails = a.get("thumbnails", [])
-                    picture = thumbnails[-1]["url"] if thumbnails else ""
-                    if any(ea["name"].lower() == a.get("artist", "").lower() for ea in results["artists"]):
-                        continue
-                    results["artists"].append({
-                        "id": f"yt_artist_{browse_id}",
-                        "artist_id": browse_id,
-                        "name": a.get("artist", "Unknown Artist"),
-                        "picture_url": picture,
-                        "fan_count": 0,
-                        "source_type": "youtube"
-                    })
-            except Exception as e:
-                logger.warning(f"YTMusic search artists failed: {e}")
+        # 3. Process playlists
+        if not isinstance(playlists_res, Exception) and isinstance(playlists_res, list):
+            for p in playlists_res:
+                if not any(ep.get("id") == p.get("id") for ep in results["playlists"]):
+                    results["playlists"].append(p)
 
-        # Smart Artist Re-ranking & Deduplication by match relevance and fan count
-        norm_q = query.strip().lower()
+        # 4. Process optional YouTube playlists & artists
+        if include_yt and not isinstance(yt_playlists_res, Exception) and yt_playlists_res:
+            for item in yt_playlists_res:
+                browse_id = item.get("browseId") or ""
+                pl_id = browse_id.replace("VL", "") if browse_id.startswith("VL") else browse_id
+                if not pl_id or any(p.get("source_id") == f"yt_playlist_{pl_id}" for p in results["playlists"]):
+                    continue
+                thumbnails = item.get("thumbnails", [])
+                cover = thumbnails[-1]["url"] if thumbnails else ""
+                author = item.get("author") or "YouTube"
+                if isinstance(author, dict):
+                    author = author.get("name", "YouTube")
+                results["playlists"].append({
+                    "id": f"yt_playlist_{pl_id}",
+                    "source_id": f"yt_playlist_{pl_id}",
+                    "source_type": "youtube",
+                    "title": item.get("title", "YouTube Playlist"),
+                    "description": f"YouTube Playlist by {author}",
+                    "cover_url": cover,
+                    "curator": str(author),
+                    "track_count": item.get("itemCount") or 0,
+                    "is_chart": False
+                })
 
-        def artist_rank_key(a: Dict[str, Any]) -> tuple:
-            name = a.get("name", "").strip().lower()
-            is_exact = 1 if name == norm_q else 0
-            is_word_match = 1 if norm_q in name.split() else 0
-            is_prefix = 1 if name.startswith(norm_q) else 0
-            fan_count = a.get("fan_count", 0) or 0
-            return (is_exact, is_word_match, is_prefix, fan_count)
+        if include_yt and not isinstance(yt_artists_res, Exception) and yt_artists_res:
+            for a in yt_artists_res:
+                browse_id = a.get("browseId")
+                if not browse_id:
+                    continue
+                thumbnails = a.get("thumbnails", [])
+                picture = thumbnails[-1]["url"] if thumbnails else ""
+                results["artists"].append({
+                    "id": f"yt_artist_{browse_id}",
+                    "artist_id": browse_id,
+                    "name": a.get("artist", "Unknown Artist"),
+                    "picture_url": picture,
+                    "fan_count": 0,
+                    "source_type": "youtube"
+                })
 
+        # Smart Artist Re-ranking & Deduplication by fuzzy/phonetic relevance + popularity
         if results.get("artists"):
-            # Deduplicate by normalized name keeping highest fan count
-            seen_artists: Dict[str, Dict[str, Any]] = {}
-            for a in results["artists"]:
-                norm_name = a.get("name", "").strip().lower()
-                if norm_name not in seen_artists or (a.get("fan_count", 0) or 0) > (seen_artists[norm_name].get("fan_count", 0) or 0):
-                    seen_artists[norm_name] = a
-
-            sorted_artists = list(seen_artists.values())
-            sorted_artists.sort(key=artist_rank_key, reverse=True)
-            results["artists"] = sorted_artists
+            results["artists"] = rank_artists(results["artists"], query)
 
         return results
 
@@ -273,14 +367,12 @@ class MetadataService:
                 logger.warning(f"Failed to resolve artist by name '{clean_id}' on Deezer: {e}")
 
             if not clean_id.isdigit():
-                ytm = self._get_ytmusic()
-                if ytm:
-                    try:
-                        yt_artists = ytm.search(clean_id, filter="artists", limit=1)
-                        if yt_artists and yt_artists[0].get("browseId"):
-                            artist_id = f"yt_artist_{yt_artists[0]['browseId']}"
-                    except Exception as e:
-                        logger.warning(f"Failed to resolve artist on YT: {e}")
+                try:
+                    yt_artists = await run_ytm("search", clean_id, filter="artists", limit=1, timeout=5.5)
+                    if yt_artists and yt_artists[0].get("browseId"):
+                        artist_id = f"yt_artist_{yt_artists[0]['browseId']}"
+                except Exception as e:
+                    logger.warning(f"Failed to resolve artist on YT: {e}")
 
         data = {
             "id": f"dz_artist_{clean_id}",
@@ -295,10 +387,9 @@ class MetadataService:
         if artist_id.startswith("yt_artist_"):
             clean_id = artist_id.replace("yt_artist_", "")
             data["id"] = f"yt_artist_{clean_id}"
-            ytm = self._get_ytmusic()
-            if ytm:
-                try:
-                    art = ytm.get_artist(clean_id)
+            try:
+                art = await run_ytm("get_artist", clean_id, timeout=6.0)
+                if art:
                     data["name"] = art.get("name", "YouTube Artist")
                     thumbnails = art.get("thumbnails", [])
                     data["picture_url"] = thumbnails[-1]["url"] if thumbnails else ""
@@ -341,8 +432,8 @@ class MetadataService:
                                 })
                     cache_service.set(cache_key, data, ttl_seconds=86400)
                     return data
-                except Exception as e:
-                    logger.error(f"Failed to fetch YouTube artist details {clean_id}: {e}")
+            except Exception as e:
+                logger.error(f"Failed to fetch YouTube artist details {clean_id}: {e}")
 
         try:
             client = get_http_client()
@@ -908,61 +999,68 @@ class MetadataService:
             })
             seen_titles.add("billboard hot 100")
 
-        # 1. Deezer playlist search
-        try:
-            client = get_http_client()
-            resp = await client.get(f"https://api.deezer.com/search/playlist?q={query}&limit={limit}")
-            if resp.status_code == 200:
-                for p in resp.json().get("data", []):
-                    t_norm = p.get("title", "").strip().lower()
-                    if t_norm in seen_titles:
-                        continue
-                    seen_titles.add(t_norm)
-                    playlists.append({
-                        "id": f"dz_playlist_{p['id']}",
-                        "source_id": str(p["id"]),
-                        "source_type": "deezer",
-                        "title": p.get("title", "Untitled Playlist"),
-                        "description": f"Curated by {p.get('user', {}).get('name', 'Community')}",
-                        "cover_url": p.get("picture_xl") or p.get("picture_big") or p.get("picture_medium", ""),
-                        "curator": p.get("user", {}).get("name", "Curated"),
-                        "track_count": p.get("nb_tracks", 0),
-                        "is_chart": "chart" in t_norm or "top" in t_norm or "billboard" in t_norm
-                    })
-        except Exception as e:
-            logger.warning(f"Deezer search playlist failed: {e}")
+        # 1. Deezer & YouTube Music playlist search concurrently
+        client = get_http_client()
 
-        # 2. YouTube Music playlist search
-        ytm = self._get_ytmusic()
-        if ytm and len(playlists) < limit:
+        async def _dz_pl():
             try:
-                yt_results = ytm.search(query, filter="playlists", limit=limit)
-                for item in yt_results:
-                    browse_id = item.get("browseId")
-                    if not browse_id:
-                        continue
-                    t_norm = item.get("title", "").strip().lower()
-                    if t_norm in seen_titles:
-                        continue
-                    seen_titles.add(t_norm)
+                return await client.get("https://api.deezer.com/search/playlist", params={"q": query, "limit": limit}, timeout=5.0)
+            except Exception as e:
+                logger.warning(f"Deezer search playlist failed: {e}")
+                return None
 
-                    thumbnails = item.get("thumbnails", [])
-                    cover_url = thumbnails[-1]["url"] if thumbnails else ""
-                    author = item.get("author", "YouTube Music")
-
-                    playlists.append({
-                        "id": f"yt_playlist_{browse_id}",
-                        "source_id": browse_id,
-                        "source_type": "youtube",
-                        "title": item.get("title", "Untitled Playlist"),
-                        "description": f"Curated by {author}",
-                        "cover_url": cover_url,
-                        "curator": author,
-                        "track_count": int(item.get("itemCount", 0)) if item.get("itemCount") and str(item.get("itemCount")).isdigit() else 25,
-                        "is_chart": "chart" in t_norm or "top" in t_norm or "billboard" in t_norm
-                    })
+        async def _yt_pl():
+            try:
+                return await run_ytm("search", query, filter="playlists", limit=limit, timeout=5.5) or []
             except Exception as e:
                 logger.warning(f"YTMusic playlist search failed: {e}")
+                return []
+
+        dz_resp, yt_results = await asyncio.gather(_dz_pl(), _yt_pl())
+
+        if dz_resp and dz_resp.status_code == 200:
+            for p in dz_resp.json().get("data", []):
+                t_norm = p.get("title", "").strip().lower()
+                if t_norm in seen_titles:
+                    continue
+                seen_titles.add(t_norm)
+                playlists.append({
+                    "id": f"dz_playlist_{p['id']}",
+                    "source_id": str(p["id"]),
+                    "source_type": "deezer",
+                    "title": p.get("title", "Untitled Playlist"),
+                    "description": f"Curated by {p.get('user', {}).get('name', 'Community')}",
+                    "cover_url": p.get("picture_xl") or p.get("picture_big") or p.get("picture_medium", ""),
+                    "curator": p.get("user", {}).get("name", "Curated"),
+                    "track_count": p.get("nb_tracks", 0),
+                    "is_chart": "chart" in t_norm or "top" in t_norm or "billboard" in t_norm
+                })
+
+        if len(playlists) < limit and yt_results:
+            for item in yt_results:
+                browse_id = item.get("browseId")
+                if not browse_id:
+                    continue
+                t_norm = item.get("title", "").strip().lower()
+                if t_norm in seen_titles:
+                    continue
+                seen_titles.add(t_norm)
+
+                thumbnails = item.get("thumbnails", [])
+                cover_url = thumbnails[-1]["url"] if thumbnails else ""
+                author = item.get("author", "YouTube Music")
+
+                playlists.append({
+                    "id": f"yt_playlist_{browse_id}",
+                    "source_id": browse_id,
+                    "source_type": "youtube",
+                    "title": item.get("title", "Untitled Playlist"),
+                    "description": f"Curated by {author}",
+                    "cover_url": cover_url,
+                    "curator": author,
+                    "track_count": int(item.get("itemCount", 0)) if item.get("itemCount") and str(item.get("itemCount")).isdigit() else 25,
+                    "is_chart": "chart" in t_norm or "top" in t_norm or "billboard" in t_norm
+                })
 
         return playlists
 
@@ -1052,10 +1150,9 @@ class MetadataService:
 
         elif clean_id.startswith("yt_playlist_"):
             real_id = clean_id.replace("yt_playlist_", "")
-            ytm = self._get_ytmusic()
-            if ytm:
-                try:
-                    pl = ytm.get_playlist(real_id, limit=override_limit or 500)
+            try:
+                pl = await run_ytm("get_playlist", real_id, limit=override_limit or 500, timeout=8.0)
+                if pl:
                     data["name"] = override_title or pl.get("title", data["name"])
                     data["description"] = override_desc or pl.get("description", "")
                     data["curator"] = pl.get("author", {}).get("name", "YouTube") if isinstance(pl.get("author"), dict) else str(pl.get("author") or "YouTube")
@@ -1100,8 +1197,8 @@ class MetadataService:
                             "source_id": video_id,
                             "position": idx + 1
                         })
-                except Exception as e:
-                    logger.error(f"Failed to fetch YTMusic playlist {real_id}: {e}")
+            except Exception as e:
+                logger.error(f"Failed to fetch YTMusic playlist {real_id}: {e}")
 
         return data
 

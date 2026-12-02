@@ -24,8 +24,12 @@ interface ConnectContextType {
   remoteSetVolume: (volume: number) => void;
   remotePlayTrack: (track: Track, queue?: Track[]) => void;
   takeOverPlaybackLocally: () => void;
-  transferPlayback: (targetDeviceId: string) => void;
-  controlRemoteDevice: (targetDeviceId: string, action: string, data?: any) => void;
+  transferPlayback: (targetDeviceId: string) => Promise<{ ok: boolean; error?: string }>;
+  controlRemoteDevice: (
+    targetDeviceId: string,
+    action: string,
+    data?: any,
+  ) => Promise<{ ok: boolean; error?: string }>;
   refreshDevices: () => Promise<void>;
 
   // Synchronized Multi-Device Speaker Group (Party Mode)
@@ -441,6 +445,7 @@ export const ConnectProvider: React.FC<{ children: React.ReactNode }> = ({ child
           state: payload.state,
         }),
       );
+      return;
     }
 
     fetch('/api/v1/connect/state', {
@@ -661,8 +666,20 @@ export const ConnectProvider: React.FC<{ children: React.ReactNode }> = ({ child
     connectWs();
     refreshDevices();
 
-    // Polling backup every 3s for responsive remote device progress & state tracking
-    const pollInterval = setInterval(refreshDevices, 3000);
+    // Fallback poll every 30s ONLY when WebSocket is disconnected and app is visible
+    const pollInterval = setInterval(() => {
+      const wsOpen = wsRef.current && wsRef.current.readyState === WebSocket.OPEN;
+      if (!wsOpen && document.visibilityState === 'visible') {
+        refreshDevices();
+      }
+    }, 30000);
+
+    const handleVis = () => {
+      if (document.visibilityState === 'visible') {
+        refreshDevices();
+      }
+    };
+    document.addEventListener('visibilitychange', handleVis);
 
     // Heartbeat ping & NTP time sync every 20s
     const pingInterval = setInterval(() => {
@@ -679,6 +696,7 @@ export const ConnectProvider: React.FC<{ children: React.ReactNode }> = ({ child
 
     return () => {
       isCancelled = true;
+      document.removeEventListener('visibilitychange', handleVis);
       clearInterval(pingInterval);
       clearInterval(pollInterval);
       if (reconnectTimeoutRef.current) clearTimeout(reconnectTimeoutRef.current);
@@ -689,7 +707,11 @@ export const ConnectProvider: React.FC<{ children: React.ReactNode }> = ({ child
     };
   }, [currentDeviceId, currentDeviceName]);
 
-  const controlRemoteDevice = (targetDeviceId: string, action: string, data?: any) => {
+  const controlRemoteDevice = async (
+    targetDeviceId: string,
+    action: string,
+    data?: any,
+  ): Promise<{ ok: boolean; error?: string }> => {
     const resolvedTrack =
       action === 'play_track' && data?.track
         ? resolveDisplayTrack(data.track, currentTrackRef.current) || data.track
@@ -734,18 +756,6 @@ export const ConnectProvider: React.FC<{ children: React.ReactNode }> = ({ child
       );
     }
 
-    // 2. Authoritative REST command for Cast, DLNA, and all remote targets
-    fetch('/api/v1/connect/command', {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({
-        target_id: targetDeviceId,
-        action,
-        data: payloadData,
-        user_id: localStorage.getItem('audiohub_user_id') || undefined,
-      }),
-    }).catch(() => {});
-
     // Optimistically update remote device state in local memory for zero lag
     setOnlineDevices((prev) =>
       prev.map((d) => {
@@ -773,6 +783,31 @@ export const ConnectProvider: React.FC<{ children: React.ReactNode }> = ({ child
         return d;
       }),
     );
+
+    // 2. Authoritative REST command for Cast, DLNA, and all remote targets — await real ACK
+    try {
+      const res = await fetch('/api/v1/connect/command', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          target_id: targetDeviceId,
+          action,
+          data: payloadData,
+          user_id: localStorage.getItem('audiohub_user_id') || undefined,
+        }),
+      });
+      if (!res.ok) {
+        const errBody = await res.json().catch(() => ({}));
+        return { ok: false, error: errBody.detail || errBody.message || `HTTP ${res.status}` };
+      }
+      const resJson = await res.json().catch(() => ({}));
+      if (resJson && resJson.status === 'error') {
+        return { ok: false, error: resJson.message || 'Device rejected command' };
+      }
+      return { ok: true };
+    } catch (e: any) {
+      return { ok: false, error: e?.message || 'Network error reaching device' };
+    }
   };
 
   // Remote Control action helpers
@@ -865,7 +900,7 @@ export const ConnectProvider: React.FC<{ children: React.ReactNode }> = ({ child
     }
   }, [activeRoom?.code, currentDeviceId]);
 
-  const transferPlayback = (targetDeviceId: string) => {
+  const transferPlayback = async (targetDeviceId: string): Promise<{ ok: boolean; error?: string }> => {
     // Pause locally first so local isPlaying becomes false before engaging remote control
     if (isPlaying) {
       togglePlay();
@@ -875,7 +910,7 @@ export const ConnectProvider: React.FC<{ children: React.ReactNode }> = ({ child
     selectRemoteDevice(targetDeviceId);
 
     if (!currentTrack) {
-      return;
+      return { ok: true };
     }
 
     const activeQueue = queue && queue.length > 0 ? queue : [currentTrack];
@@ -896,7 +931,7 @@ export const ConnectProvider: React.FC<{ children: React.ReactNode }> = ({ child
     }
 
     // Trigger via REST command for Cast, DLNA, and network devices (including full queue!)
-    controlRemoteDevice(targetDeviceId, 'play_track', {
+    return await controlRemoteDevice(targetDeviceId, 'play_track', {
       track: currentTrack,
       position: currentTime,
       queue: activeQueue,

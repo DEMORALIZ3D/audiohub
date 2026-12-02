@@ -39,6 +39,7 @@ import {
 import type React from 'react';
 import { useEffect, useState } from 'react';
 import { AzifyLogoMark } from '../components/AzifyLogoMark';
+import { HealthPerformancePanel } from '../components/HealthPerformancePanel';
 import { MusicImporter } from '../components/MusicImporter';
 import { NfcInviteModal } from '../components/NfcInviteModal';
 import { PairDeviceModal } from '../components/PairDeviceModal';
@@ -47,7 +48,7 @@ import { fetchServerBranding, useBranding } from '../config/branding';
 import { useAuth } from '../context/AuthContext';
 import { usePlayer } from '../context/PlayerContext';
 import { usePwaInstall } from '../context/PwaInstallContext';
-import { getServerBaseUrl, isStandaloneApp } from '../utils/apiConfig';
+import { getServerBaseUrl, isStandaloneApp, resolveApiUrl } from '../utils/apiConfig';
 
 type TabType =
   | 'app'
@@ -58,6 +59,7 @@ type TabType =
   | 'email'
   | 'activity'
   | 'diagnostics'
+  | 'health'
   | 'branding';
 
 export const SettingsView: React.FC = () => {
@@ -679,7 +681,7 @@ export const SettingsView: React.FC = () => {
       )}
 
       {/* Header & User Profile Info */}
-      <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-4 mb-6 pb-6 border-b border-white/10 pt-[max(env(safe-area-inset-top,0px),1.75rem)] md:pt-0">
+      <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-4 mb-6 pb-6 border-b border-white/10 pt-2 md:pt-0">
         <div>
           <div className="flex items-center gap-3">
             <h1 className="text-2xl md:text-3xl font-extrabold tracking-tight">
@@ -873,6 +875,18 @@ export const SettingsView: React.FC = () => {
               {diagnosticData.has_bot_alert && (
                 <span className="w-2 h-2 rounded-full bg-red-500 animate-ping ml-0.5" />
               )}
+            </button>
+
+            <button
+              onClick={() => setActiveTab('health')}
+              className={`px-3.5 py-2 rounded-lg text-xs font-bold flex items-center gap-2 whitespace-nowrap transition-all ${
+                activeTab === 'health'
+                  ? 'bg-spotify-green text-black'
+                  : 'text-spotify-gray hover:text-white hover:bg-white/5'
+              }`}
+            >
+              <Zap className="w-4 h-4" />
+              <span>Health & Performance</span>
             </button>
 
             <button
@@ -1292,7 +1306,7 @@ export const SettingsView: React.FC = () => {
 
                 <div className="space-y-2">
                   <a
-                    href="/api/v1/download/apk"
+                    href={resolveApiUrl('/api/v1/download/apk')}
                     download="audiohub.apk"
                     className="w-full py-2.5 px-4 rounded-full font-bold text-xs transition-all flex items-center justify-center gap-2 bg-spotify-green hover:bg-spotify-green/90 text-black shadow-lg shadow-spotify-green/20"
                   >
@@ -2248,6 +2262,11 @@ export const SettingsView: React.FC = () => {
             )}
           </div>
         </div>
+      )}
+
+      {/* ---------------- TAB: Health & Performance ---------------- */}
+      {isAdmin && activeTab === 'health' && (
+        <HealthPerformancePanel userId={currentUser?.id} />
       )}
 
       {/* ---------------- TAB: White-Label & Family Name (Admin / Super Admin Only) ---------------- */}

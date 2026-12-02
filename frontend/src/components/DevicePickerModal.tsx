@@ -15,6 +15,7 @@ import {
   X,
 } from 'lucide-react';
 import React from 'react';
+import { useCast } from '../context/CastContext';
 import { useConnect } from '../context/ConnectContext';
 import { usePlayer } from '../context/PlayerContext';
 
@@ -26,6 +27,7 @@ interface DevicePickerModalProps {
 export const DevicePickerModal: React.FC<DevicePickerModalProps> = ({ isOpen, onClose }) => {
   const {
     currentTrack,
+    currentTime,
     activeRoom,
     joinRoom,
     leaveRoom,
@@ -39,6 +41,14 @@ export const DevicePickerModal: React.FC<DevicePickerModalProps> = ({ isOpen, on
     castDeviceName,
     endCastSession,
   } = usePlayer();
+
+  const {
+    isNativeCast,
+    nativeDevices,
+    scanNativeCastDevices,
+    connectNativeCastDevice,
+    castTrack,
+  } = useCast();
 
   const {
     currentDeviceId,
@@ -66,18 +76,50 @@ export const DevicePickerModal: React.FC<DevicePickerModalProps> = ({ isOpen, on
   React.useEffect(() => {
     if (isOpen) {
       refreshDevices();
+      if (isNativeCast) {
+        void scanNativeCastDevices();
+      }
     }
-  }, [isOpen]);
+  }, [isOpen, isNativeCast]);
 
   const handleScanNetwork = async () => {
     setIsScanning(true);
     try {
-      await fetch('/api/v1/connect/scan', { method: 'POST' });
+      await Promise.all([
+        fetch('/api/v1/connect/scan', { method: 'POST' }).catch(() => {}),
+        isNativeCast ? scanNativeCastDevices() : Promise.resolve(),
+      ]);
       await refreshDevices();
     } catch {
       // ignore
     } finally {
       setIsScanning(false);
+    }
+  };
+
+  const handleConnectNativeCast = async (dev: { id: string; name: string }) => {
+    setConnectingDeviceId(dev.id);
+    try {
+      const res = await connectNativeCastDevice(dev.id);
+      if (!res.ok) {
+        window.dispatchEvent(
+          new CustomEvent('audiohub:toast', {
+            detail: { message: `Could not connect to ${dev.name}: ${res.error || 'Error'}` },
+          }),
+        );
+        return;
+      }
+      if (currentTrack) {
+        await castTrack(currentTrack, currentTime || 0);
+      }
+      window.dispatchEvent(
+        new CustomEvent('audiohub:toast', {
+          detail: { message: `Casting to ${dev.name} on this Wi-Fi` },
+        }),
+      );
+      onClose();
+    } finally {
+      setConnectingDeviceId(null);
     }
   };
 
@@ -105,12 +147,20 @@ export const DevicePickerModal: React.FC<DevicePickerModalProps> = ({ isOpen, on
     );
 
     try {
-      await transferPlayback(device.id);
-      window.dispatchEvent(
-        new CustomEvent('audiohub:toast', {
-          detail: { message: `Streaming to ${device.name}!` },
-        }),
-      );
+      const result = await transferPlayback(device.id);
+      if (result && !result.ok) {
+        window.dispatchEvent(
+          new CustomEvent('audiohub:toast', {
+            detail: { message: `Could not stream to ${device.name}: ${result.error || 'Unreachable'}` },
+          }),
+        );
+      } else {
+        window.dispatchEvent(
+          new CustomEvent('audiohub:toast', {
+            detail: { message: `Streaming to ${device.name}!` },
+          }),
+        );
+      }
     } catch {
       window.dispatchEvent(
         new CustomEvent('audiohub:toast', {
@@ -132,10 +182,15 @@ export const DevicePickerModal: React.FC<DevicePickerModalProps> = ({ isOpen, on
       }),
     );
     try {
-      controlRemoteDevice(device.id, 'launch_tv');
+      const result = await controlRemoteDevice(device.id, 'launch_tv');
       window.dispatchEvent(
         new CustomEvent('audiohub:toast', {
-          detail: { message: `TV Player loaded on ${device.name}!` },
+          detail: {
+            message:
+              result && !result.ok
+                ? `Could not open TV Player on ${device.name}: ${result.error || 'Error'}`
+                : `TV Player loaded on ${device.name}!`,
+          },
         }),
       );
       setTimeout(onClose, 600);
@@ -304,6 +359,66 @@ export const DevicePickerModal: React.FC<DevicePickerModalProps> = ({ isOpen, on
                   {isRemoteControlActive ? '✓ Remote Mode' : '📱 Remote Control'}
                 </button>
               </div>
+            </div>
+          )}
+
+          {/* Nearby Chromecasts discovered directly on phone's current Wi-Fi (works anywhere) */}
+          {isNativeCast && (
+            <div>
+              <div className="flex items-center justify-between mb-2">
+                <span className="text-xs font-semibold text-spotify-gray uppercase tracking-wider">
+                  Nearby Chromecasts (This Wi-Fi)
+                </span>
+                <button
+                  type="button"
+                  onClick={() => void scanNativeCastDevices()}
+                  className="text-[11px] text-spotify-green hover:underline font-medium"
+                >
+                  Refresh
+                </button>
+              </div>
+              {nativeDevices.length > 0 ? (
+                <div className="space-y-2 mb-3">
+                  {nativeDevices.map((dev) => (
+                    <div
+                      key={dev.id}
+                      onClick={() => void handleConnectNativeCast(dev)}
+                      className={`p-3 rounded-xl border transition-colors cursor-pointer flex items-center justify-between gap-2.5 ${
+                        dev.isSelected && isCastConnected
+                          ? 'bg-spotify-green/10 border-spotify-green/40'
+                          : 'bg-[#242424] border-white/10 hover:bg-white/10'
+                      }`}
+                    >
+                      <div className="flex items-center gap-3 min-w-0">
+                        <div className="p-2 rounded-lg bg-white/5 text-spotify-green shrink-0">
+                          {dev.deviceType === 'tv' ? (
+                            <Tv className="w-5 h-5" />
+                          ) : (
+                            <Cast className="w-5 h-5" />
+                          )}
+                        </div>
+                        <div className="min-w-0">
+                          <p className="text-sm font-bold text-white truncate">{dev.name}</p>
+                          <p className="text-[11px] text-spotify-gray truncate">
+                            {dev.isSelected && isCastConnected ? `Casting • ${castDeviceName || dev.name}` : dev.description}
+                          </p>
+                        </div>
+                      </div>
+                      <span className="text-xs font-semibold text-spotify-green shrink-0">
+                        {connectingDeviceId === dev.id
+                          ? 'Connecting...'
+                          : dev.isSelected && isCastConnected
+                            ? 'Connected'
+                            : 'Cast'}
+                      </span>
+                    </div>
+                  ))}
+                </div>
+              ) : (
+                <p className="text-xs text-spotify-gray mb-3">
+                  No Google Cast speakers detected on this Wi-Fi yet. Tap Refresh if your speaker just powered on.
+                </p>
+              )}
             </div>
           )}
 

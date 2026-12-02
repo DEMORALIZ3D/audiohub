@@ -275,25 +275,31 @@ class CastService:
     async def _fetch_autoplay_tracks(self, seed_track: Dict[str, Any], existing_ids: set) -> List[Dict[str, Any]]:
         """Fetches related tracks on the server when a Cast device reaches the end of its queue."""
         try:
-            from .metadata import deezer_client
-            from .youtube_music import ytmusic_client
+            from .recommender import recommender_service
+            from .metadata import metadata_service
 
             artist = (seed_track.get("artist") or "").strip()
             title = (seed_track.get("title") or "").strip()
-            query = f"{artist} {title}".strip() or artist or "top hits"
-
             candidates: List[Dict[str, Any]] = []
+
             try:
-                yt_tracks = await ytmusic_client.search_tracks(query, limit=12)
-                if yt_tracks:
-                    candidates.extend(yt_tracks)
+                radio = await recommender_service.get_track_radio(
+                    track_title=title,
+                    artist_name=artist,
+                    track_id=seed_track.get("id", ""),
+                    source_type=seed_track.get("source_type", ""),
+                    source_id=seed_track.get("source_id", ""),
+                    limit=15,
+                )
+                if radio:
+                    candidates.extend(radio)
             except Exception:
                 pass
 
             if len(candidates) < 5 and artist:
                 try:
-                    dz_res = await deezer_client.search(artist, limit=12)
-                    candidates.extend(dz_res.get("tracks", []))
+                    res = await metadata_service.search(artist, limit=12)
+                    candidates.extend(res.get("tracks", []))
                 except Exception:
                     pass
 
@@ -308,6 +314,7 @@ class CastService:
             return added
         except Exception as e:
             logger.warning(f"Cast autoplay fetch failed: {e}")
+            return []
             return []
 
     async def _prefetch_upcoming(self, dev: CastDevice):
@@ -465,9 +472,13 @@ class CastService:
             return await self.seek(device_id, 0.0)
         return False
 
+    def get_cached_devices(self) -> List[Dict[str, Any]]:
+        return [d.to_dict() for d in self.devices.values()]
+
     async def scan_devices(self, force: bool = False) -> List[Dict[str, Any]]:
         """
-        Scans local subnet for Google Cast devices via HTTP Eureka endpoint (port 8008).
+        Discovers Google Cast devices on the LAN using mDNS/Zeroconf (via pychromecast)
+        first, supplemented by fast Eureka port-8008 probes on the local subnet.
         Results are cached for 45s for instant snappy UI rendering.
         """
         try:
@@ -483,6 +494,51 @@ class CastService:
             if not force and (time.time() - self.last_scan_time) < 45.0 and self.devices:
                 return [d.to_dict() for d in self.devices.values()]
 
+            # 1. Fast Zeroconf/mDNS Cast discovery (non-blocking, works across all LAN speakers when host-networked)
+            if PYCHROMECAST_AVAILABLE:
+                try:
+                    def _mdns_discover():
+                        found, browser = pychromecast.get_chromecasts(timeout=1.5, tries=1)
+                        try:
+                            browser.stop_discovery()
+                        except Exception:
+                            pass
+                        out = []
+                        for c in found:
+                            ci = getattr(c, "cast_info", None)
+                            host = getattr(ci, "host", None) or getattr(c, "host", None)
+                            port = getattr(ci, "port", 8009) or 8009
+                            name = getattr(ci, "friendly_name", None) or getattr(c, "name", None)
+                            model = getattr(ci, "model_name", None) or "Google Cast Device"
+                            if host and name:
+                                out.append((host, port, name, model))
+                        return out
+
+                    mdns_devs = await asyncio.to_thread(_mdns_discover)
+                    for ip, port, name, model in mdns_devs:
+                        dev_id = f"cast_{ip.replace('.', '_')}"
+                        has_screen = self._determine_has_screen(name, model)
+                        existing = self.devices.get(dev_id)
+                        if existing:
+                            existing.name = name
+                            existing.ip = ip
+                            existing.port = port
+                            existing.model_name = model
+                            existing.has_screen = has_screen
+                            existing.last_seen = time.time()
+                        else:
+                            self.devices[dev_id] = CastDevice(
+                                device_id=dev_id,
+                                name=name,
+                                ip=ip,
+                                port=port,
+                                model_name=model,
+                                has_screen=has_screen,
+                            )
+                except Exception as mdns_err:
+                    logger.debug(f"mDNS Cast discovery skipped: {mdns_err}")
+
+            # 2. HTTP Eureka port-8008 probe fallback (catches devices when Docker is bridged + LAN_HOST is set)
             limits = httpx.Limits(max_connections=120, max_keepalive_connections=20)
             async with httpx.AsyncClient(limits=limits, timeout=1.2) as client:
                 priority_ips_env = os.getenv("CAST_PRIORITY_IPS", "")
@@ -744,6 +800,24 @@ class CastService:
         qs = f"?{'&'.join(q_params)}" if q_params else ""
         stream_url = f"http://{self.lan_host}:{self.lan_port}/api/v1/stream/{track_id}{qs}"
 
+        # Determine accurate audio MIME type (avoid hardcoding audio/mp4 for uploaded MP3/FLAC/WAV)
+        from .audio_streamer import guess_audio_mime
+        cast_content_type = "audio/mp4"
+        try:
+            from ..database import SessionLocal
+            from ..models import Track
+            t_db = SessionLocal()
+            try:
+                t_row = t_db.query(Track).filter(Track.id == track_id).first()
+                if t_row and t_row.local_path:
+                    cast_content_type = guess_audio_mime(t_row.local_path)
+                elif t_row and t_row.source_type == "local":
+                    cast_content_type = "audio/mpeg"
+            finally:
+                t_db.close()
+        except Exception:
+            pass
+
         def _do_play():
             cast = self._sync_get_chromecast(dev)
             full_cover = cover_url
@@ -763,7 +837,7 @@ class CastService:
             mc = cast.media_controller
             mc.play_media(
                 url=stream_url,
-                content_type="audio/mp4",
+                content_type=cast_content_type,
                 title=title or "AudioHub Track",
                 thumb=full_cover,
                 current_time=float(position_seconds) if position_seconds else 0.0,

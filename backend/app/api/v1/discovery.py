@@ -1,3 +1,4 @@
+import asyncio
 from typing import Optional
 from fastapi import APIRouter, Depends, Query
 from sqlalchemy.orm import Session
@@ -6,6 +7,7 @@ from ...database import get_db
 from ...models import User, ListeningHistory, Track
 from ...services.metadata import metadata_service
 from ...services.recommender import recommender_service
+from ...services.cache_service import cache_service
 from .auth import get_current_user
 
 router = APIRouter()
@@ -25,7 +27,7 @@ async def get_home_feed(
         .limit(20)
         .all()
     )
-    
+
     seen_ids = set()
     quick_access = []
     for h, t in recent_history:
@@ -40,29 +42,29 @@ async def get_home_feed(
                 "source_id": t.source_id,
             })
 
-    # 2. Daily Mixes (Dayparting & Telemetry feedback aware)
-    daily_mixes = await recommender_service.generate_daily_mixes(user.id, db, client_hour=hour)
+    # 2. Fetch Daily Mixes, Trending Charts, Featured Charts & Genres concurrently with singleflight
+    async def _fetch_trending():
+        return await cache_service.get_or_fetch(
+            "trending_charts_15",
+            ttl_seconds=10800,
+            fetcher=lambda: metadata_service.get_trending_charts(limit=15),
+            stale_ok=True,
+            validator=lambda v: bool(v),
+        )
 
-    # 3. Trending Charts (cached for 3 hours)
-    from ...services.cache_service import cache_service
-    trending = cache_service.get("trending_charts_15", db)
-    if not trending:
-        trending = await metadata_service.get_trending_charts(limit=15)
-        if trending:
-            cache_service.set("trending_charts_15", trending, ttl_seconds=10800, db=db)
-
-    # 4. Featured Curated Charts (UK Top 40, Billboard Hot 100, Global Top 50, etc.)
-    featured_charts = await metadata_service.get_featured_charts()
-
-    # 5. Official Genre Playlists (Country, Reggae, Dance, Hip-Hop, Rock, R&B, etc.)
-    genre_playlists = await metadata_service.get_genre_playlists()
+    daily_mixes, trending, featured_charts, genre_playlists = await asyncio.gather(
+        recommender_service.generate_daily_mixes(user.id, db, client_hour=hour),
+        _fetch_trending(),
+        metadata_service.get_featured_charts(),
+        metadata_service.get_genre_playlists(),
+    )
 
     return {
         "quick_access": quick_access,
-        "daily_mixes": daily_mixes,
-        "featured_charts": featured_charts,
-        "genre_playlists": genre_playlists,
-        "trending": trending
+        "daily_mixes": daily_mixes or [],
+        "featured_charts": featured_charts or [],
+        "genre_playlists": genre_playlists or [],
+        "trending": trending or []
     }
 
 

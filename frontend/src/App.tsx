@@ -24,19 +24,29 @@ import { PwaInstallProvider } from './context/PwaInstallContext';
 import { SearchProvider } from './context/SearchContext';
 import { AlbumView } from './pages/AlbumView';
 import { ArtistView } from './pages/ArtistView';
-import { DownloadedView } from './pages/DownloadedView';
 import { Home } from './pages/Home';
-import { LikedSongs } from './pages/LikedSongs';
-import { LoginView } from './pages/LoginView';
 import { MobileLibrary } from './pages/MobileLibrary';
-import { PairTvView } from './pages/PairTvView';
 import { PlaylistView } from './pages/PlaylistView';
 import { Search } from './pages/Search';
-import { SetupWizardView } from './pages/SetupWizardView';
 import { getServerBaseUrl, isStandaloneApp, isTvPlatform, resolveApiUrl } from './utils/apiConfig';
 import type { ShareOptions } from './utils/shareUtils';
 
-// Code-split heavy views & modals to optimize initial bundle size
+// Code-split secondary pages & heavy views/modals so cold boot stays lean
+const LoginView = lazy(() =>
+  import('./pages/LoginView').then((m) => ({ default: m.LoginView })),
+);
+const SetupWizardView = lazy(() =>
+  import('./pages/SetupWizardView').then((m) => ({ default: m.SetupWizardView })),
+);
+const PairTvView = lazy(() =>
+  import('./pages/PairTvView').then((m) => ({ default: m.PairTvView })),
+);
+const DownloadedView = lazy(() =>
+  import('./pages/DownloadedView').then((m) => ({ default: m.DownloadedView })),
+);
+const LikedSongs = lazy(() =>
+  import('./pages/LikedSongs').then((m) => ({ default: m.LikedSongs })),
+);
 const SettingsView = lazy(() =>
   import('./pages/SettingsView').then((m) => ({ default: m.SettingsView })),
 );
@@ -183,13 +193,23 @@ const AppContent: React.FC = () => {
     return isStandaloneApp() && !getServerBaseUrl();
   });
   const [sharedTrackForPlaylist, setSharedTrackForPlaylist] = useState<Track | null>(null);
-  const { showVisualizer, setShowVisualizer, showDeviceModal, setShowDeviceModal, playTrack } =
-    usePlayer();
+  const {
+    showVisualizer,
+    setShowVisualizer,
+    showDeviceModal,
+    setShowDeviceModal,
+    showLyrics,
+    playTrack,
+  } = usePlayer();
 
   // Check if server requires initial first-run setup
   useEffect(() => {
     let mounted = true;
     async function checkSetup() {
+      if (isStandaloneApp() && !getServerBaseUrl()) {
+        if (mounted) setSetupRequired(false);
+        return;
+      }
       try {
         const res = await fetch(resolveApiUrl('/api/v1/setup/status'));
         if (res.ok) {
@@ -200,10 +220,14 @@ const AppContent: React.FC = () => {
             if (isReq && activeTab !== 'setup') {
               setActiveTab('setup');
             }
+            return;
           }
         }
       } catch (err) {
         console.debug('Failed to query setup status:', err);
+      }
+      if (mounted) {
+        setSetupRequired(false);
       }
     }
     checkSetup();
@@ -493,11 +517,19 @@ const AppContent: React.FC = () => {
   }
 
   if (initialRoute.tab === 'pair' || activeTab === 'pair') {
-    return <PairTvView />;
+    return (
+      <Suspense fallback={null}>
+        <PairTvView />
+      </Suspense>
+    );
   }
 
   if (setupRequired === true || activeTab === 'setup' || initialRoute.tab === 'setup') {
-    return <SetupWizardView onComplete={handleSetupComplete} />;
+    return (
+      <Suspense fallback={null}>
+        <SetupWizardView onComplete={handleSetupComplete} />
+      </Suspense>
+    );
   }
 
   if (!currentUser) {
@@ -509,10 +541,10 @@ const AppContent: React.FC = () => {
       window.location.pathname.includes('/tv');
     if (isTvMode) {
       return (
-        <div className="flex flex-col h-screen w-screen overflow-hidden bg-black select-none relative">
+        <div className="flex flex-col h-[100dvh] w-screen overflow-hidden bg-black select-none relative">
           <Suspense
             fallback={
-              <div className="h-screen w-screen bg-[#070709] flex items-center justify-center text-spotify-gray">
+              <div className="h-[100dvh] w-screen bg-[#070709] flex items-center justify-center text-spotify-gray">
                 <div className="w-8 h-8 border-2 border-spotify-green border-t-transparent rounded-full animate-spin" />
               </div>
             }
@@ -522,7 +554,11 @@ const AppContent: React.FC = () => {
         </div>
       );
     }
-    return <LoginView isTvMode={isTvMode} />;
+    return (
+      <Suspense fallback={null}>
+        <LoginView isTvMode={isTvMode} />
+      </Suspense>
+    );
   }
 
   const navigateToArtist = (artistId: string) => {
@@ -617,10 +653,10 @@ const AppContent: React.FC = () => {
 
   if (activeTab === 'tv') {
     return (
-      <div className="flex flex-col h-screen w-screen overflow-hidden bg-black select-none relative">
+      <div className="flex flex-col h-[100dvh] w-screen overflow-hidden bg-black select-none relative">
         <Suspense
           fallback={
-            <div className="h-screen w-screen bg-[#070709] flex items-center justify-center text-spotify-gray">
+            <div className="h-[100dvh] w-screen bg-[#070709] flex items-center justify-center text-spotify-gray">
               <div className="w-8 h-8 border-2 border-spotify-green border-t-transparent rounded-full animate-spin" />
             </div>
           }
@@ -632,7 +668,7 @@ const AppContent: React.FC = () => {
   }
 
   return (
-    <div className="flex flex-col h-screen w-screen overflow-hidden bg-black select-none relative">
+    <div className="flex flex-col h-[100dvh] w-screen overflow-hidden bg-black select-none relative">
       {/* In-App Browser (Messenger / Instagram) Breakout Notification */}
       <InAppBrowserBanner />
 
@@ -657,7 +693,7 @@ const AppContent: React.FC = () => {
         />
 
         {/* Main Scrollable View */}
-        <main className="flex-1 flex flex-col overflow-hidden bg-[#121212] md:m-2 md:ml-0 md:rounded-lg relative pt-[env(safe-area-inset-top,0px)]">
+        <main className="flex-1 flex flex-col overflow-hidden bg-[#121212] md:m-2 md:ml-0 md:rounded-lg relative pt-[var(--safe-area-inset-top,env(safe-area-inset-top,0px))]">
           <Suspense
             fallback={
               <div className="flex-1 flex items-center justify-center text-spotify-gray">
@@ -696,30 +732,42 @@ const AppContent: React.FC = () => {
         onClose={() => setIsMobileNowPlayingOpen(false)}
       />
 
-      {/* Modals & Overlays */}
+      {/* Modals & Overlays (mounted conditionally so closed modals never bloat cold-load JS) */}
       <Suspense fallback={null}>
-        <LyricsModal />
-        <VisualizerModal isOpen={showVisualizer} onClose={() => setShowVisualizer(false)} />
-        <DevicePickerModal isOpen={showDeviceModal} onClose={() => setShowDeviceModal(false)} />
-        <GroupSessionModal
-          isOpen={showGroupSessionModal}
-          onClose={() => {
-            setShowGroupSessionModal(false);
-            setInitialRoomCode(null);
-          }}
-          initialCode={initialRoomCode}
-        />
-        <ListeningStatsModal isOpen={showStatsModal} onClose={() => setShowStatsModal(false)} />
-        <ShareModal
-          isOpen={showShareModal}
-          onClose={() => setShowShareModal(false)}
-          data={shareData}
-        />
-        <AddToPlaylistModal
-          isOpen={!!sharedTrackForPlaylist}
-          onClose={() => setSharedTrackForPlaylist(null)}
-          track={sharedTrackForPlaylist}
-        />
+        {showLyrics && <LyricsModal />}
+        {showVisualizer && (
+          <VisualizerModal isOpen={showVisualizer} onClose={() => setShowVisualizer(false)} />
+        )}
+        {showDeviceModal && (
+          <DevicePickerModal isOpen={showDeviceModal} onClose={() => setShowDeviceModal(false)} />
+        )}
+        {showGroupSessionModal && (
+          <GroupSessionModal
+            isOpen={showGroupSessionModal}
+            onClose={() => {
+              setShowGroupSessionModal(false);
+              setInitialRoomCode(null);
+            }}
+            initialCode={initialRoomCode}
+          />
+        )}
+        {showStatsModal && (
+          <ListeningStatsModal isOpen={showStatsModal} onClose={() => setShowStatsModal(false)} />
+        )}
+        {showShareModal && (
+          <ShareModal
+            isOpen={showShareModal}
+            onClose={() => setShowShareModal(false)}
+            data={shareData}
+          />
+        )}
+        {sharedTrackForPlaylist && (
+          <AddToPlaylistModal
+            isOpen={!!sharedTrackForPlaylist}
+            onClose={() => setSharedTrackForPlaylist(null)}
+            track={sharedTrackForPlaylist}
+          />
+        )}
       </Suspense>
       <QueueDrawer />
       <PopoutPlayer />
@@ -741,7 +789,7 @@ const AppContent: React.FC = () => {
 
       {/* Global Toast Notification */}
       {toastMessage && (
-        <div className="fixed top-5 left-1/2 -translate-x-1/2 z-[9999] pointer-events-none animate-slide-down">
+        <div className="fixed top-[max(1.25rem,calc(var(--safe-area-inset-top,env(safe-area-inset-top,0px))+0.5rem))] left-1/2 -translate-x-1/2 z-[9999] pointer-events-none animate-slide-down">
           <div className="bg-[#1f1f23]/95 backdrop-blur-md text-white text-xs sm:text-sm font-medium px-4 py-2.5 rounded-full shadow-2xl border border-white/10 flex items-center gap-2">
             <span className="w-2 h-2 rounded-full bg-spotify-green animate-pulse" />
             <span>{toastMessage}</span>

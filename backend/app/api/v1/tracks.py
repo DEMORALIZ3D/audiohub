@@ -517,8 +517,7 @@ async def get_track_search_alternatives(
     results = []
 
     try:
-        from ...services.yt_client import get_ytmusic
-        ytm = get_ytmusic()
+        from ...services.yt_client import run_ytm
 
         # Check if user pasted direct YouTube URL or raw 11-char videoId
         custom_vid = None
@@ -529,9 +528,9 @@ async def get_track_search_alternatives(
             elif len(q.strip()) == 11 and not re.search(r"\s", q.strip()):
                 custom_vid = q.strip()
 
-        if custom_vid and ytm:
+        if custom_vid:
             try:
-                s_info = ytm.get_song(custom_vid)
+                s_info = await run_ytm("get_song", custom_vid, timeout=6.0) or {}
                 v_det = s_info.get("videoDetails", {})
                 results.append({
                     "video_id": custom_vid,
@@ -554,10 +553,10 @@ async def get_track_search_alternatives(
                 })
 
         # Regular search if not a direct URL or to fill remaining slots
-        if ytm and len(results) < 8:
-            raw_res = ytm.search(search_q, filter="songs", limit=8) or []
+        if len(results) < 8:
+            raw_res = await run_ytm("search", search_q, filter="songs", limit=8, timeout=6.0) or []
             if not raw_res:
-                raw_res = ytm.search(search_q, limit=8) or []
+                raw_res = await run_ytm("search", search_q, limit=8, timeout=6.0) or []
 
             seen_ids = set(r["video_id"] for r in results)
             for r in raw_res:

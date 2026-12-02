@@ -11,7 +11,7 @@ from .config import settings
 from .database import engine, Base, SessionLocal
 from sqlalchemy import text
 from .models import User, SystemSetting
-from .api.v1 import auth, search, stream, tracks, playlists, discovery, lyrics, settings as app_settings, slskd, artists, albums, admin, uploads, rooms, stats, connect, share, scanner, wrapped, setup
+from .api.v1 import auth, search, stream, tracks, playlists, discovery, lyrics, settings as app_settings, slskd, artists, albums, admin, uploads, rooms, stats, connect, share, scanner, wrapped, setup, telemetry
 from .api.subsonic import rest as subsonic_rest
 
 logging.basicConfig(level=logging.INFO)
@@ -88,12 +88,71 @@ app.add_middleware(
     allow_methods=["*"],
     allow_headers=["*"],
 )
-app.add_middleware(GZipMiddleware, minimum_size=1000)
+
+class SelectiveGZipMiddleware:
+    """
+    Apply GZip only to JSON/HTML/text responses; never compress audio streams,
+    HTTP Range requests, or binary APK/WGT/IPK downloads.
+    """
+    def __init__(self, app, minimum_size: int = 1000):
+        self.app = app
+        self.gzip = GZipMiddleware(app, minimum_size=minimum_size)
+
+    async def __call__(self, scope, receive, send):
+        if scope["type"] == "http":
+            path = scope.get("path", "")
+            headers = dict(scope.get("headers") or [])
+            has_range = b"range" in headers
+            if (
+                has_range
+                or path.startswith(("/api/v1/stream", "/rest/stream", "/api/v1/download/"))
+                or path.endswith((".apk", ".wgt", ".ipk"))
+            ):
+                await self.app(scope, receive, send)
+                return
+        await self.gzip(scope, receive, send)
+
+app.add_middleware(SelectiveGZipMiddleware, minimum_size=1000)
+
+import time
 
 @app.middleware("http")
-async def add_cache_control_header(request: Request, call_next):
-    response = await call_next(request)
+async def telemetry_and_cache_middleware(request: Request, call_next):
     path = request.url.path
+    should_measure = path.startswith(("/api/", "/rest/")) and path not in (
+        "/api/v1/health",
+        "/api/v1/telemetry/client-events",
+    )
+    start = time.perf_counter()
+    status_code = 500
+    err_type = None
+    err_msg = None
+    try:
+        response = await call_next(request)
+        status_code = response.status_code
+    except Exception as exc:
+        err_type = type(exc).__name__
+        err_msg = str(exc)
+        raise
+    finally:
+        if should_measure:
+            dur_ms = (time.perf_counter() - start) * 1000.0
+            uid = (
+                request.headers.get("X-User-Id")
+                or request.query_params.get("user_id")
+                or None
+            )
+            from .services.telemetry_service import telemetry_service
+            await telemetry_service.record_request(
+                method=request.method,
+                route=path,
+                status_code=status_code,
+                duration_ms=dur_ms,
+                user_id=uid,
+                error_type=err_type,
+                error_msg=err_msg,
+            )
+
     if path in ["/", "/index.html", "/manifest.webmanifest"] or "sw.js" in path:
         response.headers["Cache-Control"] = "no-cache, no-store, must-revalidate, max-age=0"
         response.headers["Pragma"] = "no-cache"
@@ -108,8 +167,8 @@ async def startup_event():
     run_migrations()
 
     async def periodic_engine_updater():
-        # Wait 30 seconds after boot before checking for updates
-        await asyncio.sleep(30)
+        # Defer engine pip check so container boot / first requests never contend with pip
+        await asyncio.sleep(21600)
         while True:
             try:
                 logger.info("Running background yt-dlp & ytmusicapi update check...")
@@ -196,6 +255,7 @@ app.include_router(connect.router, prefix="/api/v1/connect", tags=["Connect"])
 app.include_router(share.router, prefix="/api/v1", tags=["Share & QR"])
 app.include_router(scanner.router, prefix="/api/v1", tags=["Optical Album Scanner"])
 app.include_router(wrapped.router, prefix="/api/v1/wrapped", tags=["Wrapped & Shorts"])
+app.include_router(telemetry.router, prefix="/api/v1", tags=["Telemetry & Observability"])
 
 
 # Subsonic API compatibility endpoint for Symfonium
@@ -359,7 +419,11 @@ def download_webos_direct():
 @app.exception_handler(404)
 async def spa_404_fallback(request: Request, _exc: StarletteHTTPException):
     path = request.url.path
-    if request.method in ["GET", "HEAD"] and not path.startswith(("/api", "/rest", "/assets")):
+    if (
+        request.method in ["GET", "HEAD"]
+        and not path.startswith(("/api", "/rest", "/assets"))
+        and not path.endswith((".apk", ".wgt", ".ipk"))
+    ):
         index_file = frontend_dist / "index.html"
         if index_file.exists():
             return FileResponse(index_file)

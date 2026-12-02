@@ -1,4 +1,4 @@
-const CACHE_NAME = 'audiohub-v12';
+const CACHE_NAME = 'audiohub-v13';
 
 self.addEventListener('install', () => {
   self.skipWaiting();
@@ -29,10 +29,11 @@ self.addEventListener('message', (event) => {
 });
 
 self.addEventListener('fetch', (event) => {
-  // Pass audio streams, API requests, and version endpoint directly to network
+  // Pass audio streams, API requests, and native package downloads directly to network
   if (
     event.request.url.includes('/api/') ||
     event.request.url.includes('/rest/') ||
+    /\.(apk|wgt|ipk)(\?|$)/i.test(event.request.url) ||
     event.request.method !== 'GET'
   ) {
     return;

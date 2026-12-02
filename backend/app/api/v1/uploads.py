@@ -1,3 +1,4 @@
+import asyncio
 import os
 import shutil
 import uuid
@@ -28,6 +29,46 @@ class SaveUploadReq(BaseModel):
     cover_url: Optional[str] = None
     is_private: bool = True  # True = private to uploader, False = shared with family
 
+async def _stream_upload_to_file(upload_file: UploadFile, dest: Path) -> int:
+    """Stream an UploadFile to disk in 1 MB chunks without buffering the entire file in RAM."""
+    total = 0
+    with open(dest, "wb") as f:
+        while True:
+            chunk = await upload_file.read(1024 * 1024)
+            if not chunk:
+                break
+            await asyncio.to_thread(f.write, chunk)
+            total += len(chunk)
+    return total
+
+
+async def _ensure_faststart_mp4(file_path: Path) -> None:
+    """
+    Relocate MP4/M4A moov atom to byte 0 (`-movflags +faststart`) so streaming & Range
+    seeking start instantaneously on mobile networks without scanning EOF.
+    """
+    if file_path.suffix.lower() not in {".m4a", ".mp4"}:
+        return
+    ffmpeg_bin = shutil.which("ffmpeg")
+    if not ffmpeg_bin:
+        return
+    tmp_out = file_path.with_suffix(f".faststart{file_path.suffix}")
+    try:
+        proc = await asyncio.create_subprocess_exec(
+            ffmpeg_bin, "-y", "-i", str(file_path), "-c", "copy", "-movflags", "+faststart", str(tmp_out),
+            stdout=asyncio.subprocess.DEVNULL,
+            stderr=asyncio.subprocess.DEVNULL,
+        )
+        await asyncio.wait_for(proc.wait(), timeout=30.0)
+        if proc.returncode == 0 and tmp_out.exists() and tmp_out.stat().st_size > 0:
+            os.replace(tmp_out, file_path)
+    except Exception as e:
+        logger.debug(f"Faststart remux skipped for {file_path.name}: {e}")
+    finally:
+        if tmp_out.exists():
+            tmp_out.unlink(missing_ok=True)
+
+
 @router.post("/inspect")
 async def inspect_uploaded_audio(
     file: UploadFile = File(...),
@@ -38,15 +79,13 @@ async def inspect_uploaded_audio(
     inspect embedded tags using mutagen, and return candidate metadata.
     """
     ext = Path(file.filename or "song.mp3").suffix.lower()
-    if ext not in [".mp3", ".m4a", ".wav", ".flac", ".ogg", ".aac"]:
-        raise HTTPException(status_code=400, detail="Unsupported audio format. Supported: MP3, M4A, WAV, FLAC, OGG")
+    if ext not in [".mp3", ".m4a", ".wav", ".flac", ".ogg", ".aac", ".opus"]:
+        raise HTTPException(status_code=400, detail="Unsupported audio format. Supported: MP3, M4A, WAV, FLAC, OGG, AAC, OPUS")
 
     temp_id = f"upl_{uuid.uuid4().hex[:12]}{ext}"
     temp_path = settings.TEMP_DIR / temp_id
 
-    content = await file.read()
-    with open(temp_path, "wb") as f:
-        f.write(content)
+    file_size = await _stream_upload_to_file(file, temp_path)
 
     title = Path(file.filename or "My Song").stem
     artist = current_user.display_name or current_user.username
@@ -93,7 +132,7 @@ async def inspect_uploaded_audio(
         "album": album,
         "duration_seconds": duration,
         "original_filename": file.filename,
-        "file_size_bytes": len(content)
+        "file_size_bytes": file_size
     }
 
 @router.get("/match-metadata")
@@ -105,7 +144,7 @@ async def match_metadata(query: str = Query(..., min_length=2)):
     try:
         from ...services.http_client import get_http_client
         client = get_http_client()
-        resp = await client.get(f"https://api.deezer.com/search?q={query}&limit=6")
+        resp = await client.get("https://api.deezer.com/search", params={"q": query, "limit": 6})
         if resp.status_code == 200:
             data = resp.json().get("data", [])
             for d in data:
@@ -146,10 +185,9 @@ async def save_uploaded_audio(
     if file:
         ext = Path(file.filename or "song.mp3").suffix.lower()
         dest_path = user_upload_dir / f"{clean_name}_{track_id}{ext}"
-        content = await file.read()
-        with open(dest_path, "wb") as f:
-            f.write(content)
-        file_size = len(content)
+        await _stream_upload_to_file(file, dest_path)
+        await _ensure_faststart_mp4(dest_path)
+        file_size = dest_path.stat().st_size
     elif temp_file_id:
         temp_path = settings.TEMP_DIR / temp_file_id
         if not temp_path.exists():
@@ -157,6 +195,7 @@ async def save_uploaded_audio(
         ext = temp_path.suffix.lower()
         dest_path = user_upload_dir / f"{clean_name}_{track_id}{ext}"
         shutil.move(str(temp_path), str(dest_path))
+        await _ensure_faststart_mp4(dest_path)
         file_size = dest_path.stat().st_size
     else:
         raise HTTPException(status_code=400, detail="Missing audio file or temporary upload ID")

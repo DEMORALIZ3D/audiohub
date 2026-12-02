@@ -7,8 +7,8 @@ android {
         applicationId "com.audiohub.music"
         minSdkVersion rootProject.ext.minSdkVersion
         targetSdkVersion rootProject.ext.targetSdkVersion
-        versionCode 1
-        versionName "1.0"
+        versionCode 2
+        versionName "1.1.0"
         testInstrumentationRunner "androidx.test.runner.AndroidJUnitRunner"
         aaptOptions {
              // Files and dirs to omit from the packaged assets dir, modified to accommodate modern web apps.
@@ -18,28 +18,41 @@ android {
     }
     signingConfigs {
         release {
-            if (System.getenv("ANDROID_KEYSTORE_PATH")) {
-                storeFile file(System.getenv("ANDROID_KEYSTORE_PATH"))
+            def ksPath = System.getenv("ANDROID_KEYSTORE_PATH")
+            if (ksPath) {
+                storeFile file(ksPath)
                 storePassword System.getenv("ANDROID_KEYSTORE_PASSWORD") ?: ""
                 keyAlias System.getenv("ANDROID_KEY_ALIAS") ?: "audiohub"
                 keyPassword System.getenv("ANDROID_KEY_PASSWORD") ?: ""
                 v1SigningEnabled true
                 v2SigningEnabled true
+                enableV3Signing = true
             }
         }
     }
     buildTypes {
         release {
+            debuggable false
             if (System.getenv("ANDROID_KEYSTORE_PATH")) {
                 signingConfig signingConfigs.release
-            } else {
-                signingConfig signingConfigs.debug
             }
             minifyEnabled false
             proguardFiles getDefaultProguardFile('proguard-android.txt'), 'proguard-rules.pro'
         }
         debug {
             signingConfig signingConfigs.debug
+        }
+    }
+
+    applicationVariants.all { variant ->
+        if (variant.buildType.name == "release") {
+            variant.preBuildProvider.configure {
+                doFirst {
+                    if (!System.getenv("ANDROID_KEYSTORE_PATH")) {
+                        throw new GradleException("ANDROID_KEYSTORE_PATH must be set for release builds (refusing to sign release APK with debug key).")
+                    }
+                }
+            }
         }
     }
 }
@@ -57,6 +70,8 @@ dependencies {
     implementation "androidx.coordinatorlayout:coordinatorlayout:$androidxCoordinatorLayoutVersion"
     implementation "androidx.core:core-splashscreen:$coreSplashScreenVersion"
     implementation project(':capacitor-android')
+    implementation "com.google.android.gms:play-services-cast-framework:21.5.0"
+    implementation "androidx.mediarouter:mediarouter:1.7.0"
     testImplementation "junit:junit:$junitVersion"
     androidTestImplementation "androidx.test.ext:junit:$androidxJunitVersion"
     androidTestImplementation "androidx.test.espresso:espresso-core:$androidxEspressoCoreVersion"

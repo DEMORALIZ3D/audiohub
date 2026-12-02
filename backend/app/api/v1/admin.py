@@ -535,15 +535,40 @@ async def upload_apk_file(
     file: UploadFile = File(...),
     admin: User = Depends(require_admin)
 ):
-    if not file.filename.lower().endswith(".apk"):
+    if not file.filename or not file.filename.lower().endswith(".apk"):
         raise HTTPException(status_code=400, detail="Only .apk files are supported")
-    
+
+    settings.DOWNLOADS_DIR.mkdir(parents=True, exist_ok=True)
+    tmp_path = settings.DOWNLOADS_DIR / "audiohub.apk.tmp"
     dest_path = settings.DOWNLOADS_DIR / "audiohub.apk"
-    content = await file.read()
-    with open(dest_path, "wb") as f:
-        f.write(content)
-    
-    size_mb = round(len(content) / (1024 * 1024), 1)
+
+    total_bytes = 0
+    first_chunk = True
+    try:
+        with open(tmp_path, "wb") as f:
+            while True:
+                chunk = await file.read(1024 * 1024)
+                if not chunk:
+                    break
+                if first_chunk:
+                    first_chunk = False
+                    if not chunk.startswith(b"PK\x03\x04"):
+                        raise HTTPException(status_code=400, detail="Invalid APK file (not a valid ZIP archive)")
+                f.write(chunk)
+                total_bytes += len(chunk)
+        if total_bytes == 0:
+            raise HTTPException(status_code=400, detail="Uploaded APK file is empty")
+        os.replace(tmp_path, dest_path)
+    except HTTPException:
+        if tmp_path.exists():
+            tmp_path.unlink(missing_ok=True)
+        raise
+    except Exception as e:
+        if tmp_path.exists():
+            tmp_path.unlink(missing_ok=True)
+        raise HTTPException(status_code=500, detail=f"Failed to save APK: {e}")
+
+    size_mb = round(total_bytes / (1024 * 1024), 1)
     return {
         "status": "success",
         "message": f"Successfully uploaded {file.filename} ({size_mb} MB)",

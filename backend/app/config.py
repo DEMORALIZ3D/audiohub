@@ -9,6 +9,8 @@ class Settings(BaseSettings):
     SECRET_KEY: str = os.getenv("SECRET_KEY", "audiohub-super-secret-key-change-in-prod")
     HOST: str = "0.0.0.0"
     PORT: int = int(os.getenv("PORT", "4533"))
+    LAN_HOST: str = os.getenv("LAN_HOST", "")
+    PUBLIC_URL: str = os.getenv("PUBLIC_URL", "")
 
     # Branding Configuration (Configurable for easy future rebrand)
     BRAND_NAME: str = os.getenv("BRAND_NAME", "Audiohub - homelab entertainment")

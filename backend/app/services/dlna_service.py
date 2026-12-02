@@ -202,6 +202,9 @@ class DlnaService:
             return ok
         return False
 
+    def get_cached_devices(self) -> List[Dict[str, Any]]:
+        return [d.to_dict() for d in self.devices.values()]
+
     async def scan_devices(self, force: bool = False) -> List[Dict[str, Any]]:
         """
         Asynchronously scan the home subnet for DLNA / UPnP MediaRenderers.

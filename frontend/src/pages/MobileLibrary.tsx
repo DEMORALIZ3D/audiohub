@@ -197,7 +197,7 @@ export const MobileLibrary: React.FC<MobileLibraryProps> = ({
   return (
     <div className="flex-1 overflow-y-auto bg-[#121212] p-4 text-white flex flex-col pb-44">
       {/* Navigation Breadcrumbs */}
-      <div className="pt-[max(env(safe-area-inset-top,0px),1rem)] md:pt-1 -mx-2 mb-2">
+      <div className="pt-2 md:pt-1 -mx-2 mb-2">
         <Breadcrumbs
           items={[{ label: 'Dashboard', tab: 'home' }, { label: 'Your Library' }]}
           backLabel="Dashboard"

@@ -212,7 +212,7 @@ export const VisualizerModal: React.FC<VisualizerModalProps> = ({ isOpen, onClos
 
       {/* Top Header Bar - Mobile-first, responsive and never squashed */}
       <div
-        className={`relative z-20 px-3 sm:px-6 py-2 sm:py-3 pt-[max(0.75rem,env(safe-area-inset-top,0px))] flex items-center justify-between gap-2 max-w-full transition-opacity duration-300 ${
+        className={`relative z-20 px-3 sm:px-6 py-2 sm:py-3 pt-[max(0.75rem,var(--safe-area-inset-top,env(safe-area-inset-top,0px)))] flex items-center justify-between gap-2 max-w-full transition-opacity duration-300 ${
           controlsHovered ? 'opacity-100' : 'opacity-0 pointer-events-none'
         }`}
       >
