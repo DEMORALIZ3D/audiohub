@@ -31,6 +31,7 @@ import type React from 'react';
 import { useState } from 'react';
 import { useConnect } from '../context/ConnectContext';
 import { usePlayer } from '../context/PlayerContext';
+import { resolveApiUrl } from '../utils/apiConfig';
 import { formatTime, resolveDisplayTrack } from '../utils/formatters';
 import { navigateToArtist } from '../utils/navigation';
 import { canShareTrack, getTrackShareData, shareContent } from '../utils/shareUtils';
@@ -369,9 +370,17 @@ export const MobileNowPlayingModal: React.FC<MobileNowPlayingModalProps> = ({
                             alt={activeTrack.title}
                             className="w-full h-full object-cover"
                             onError={(e) => {
-                              const fallback = `/api/v1/tracks/${encodeURIComponent(activeTrack.id)}/cover`;
-                              if (!e.currentTarget.src.includes('/api/v1/tracks/')) {
+                              const fallback = resolveApiUrl(
+                                `/api/v1/tracks/${encodeURIComponent(activeTrack.id)}/cover`,
+                              );
+                              if (
+                                !e.currentTarget.src.includes('/api/v1/tracks/') &&
+                                e.currentTarget.dataset.coverFallback !== '1'
+                              ) {
+                                e.currentTarget.dataset.coverFallback = '1';
                                 e.currentTarget.src = fallback;
+                              } else {
+                                e.currentTarget.style.display = 'none';
                               }
                             }}
                           />
@@ -399,9 +408,17 @@ export const MobileNowPlayingModal: React.FC<MobileNowPlayingModalProps> = ({
                     alt={activeTrack.title}
                     className="w-full h-full object-cover"
                     onError={(e) => {
-                      const fallback = `/api/v1/tracks/${encodeURIComponent(activeTrack.id)}/cover`;
-                      if (!e.currentTarget.src.includes('/api/v1/tracks/')) {
+                      const fallback = resolveApiUrl(
+                        `/api/v1/tracks/${encodeURIComponent(activeTrack.id)}/cover`,
+                      );
+                      if (
+                        !e.currentTarget.src.includes('/api/v1/tracks/') &&
+                        e.currentTarget.dataset.coverFallback !== '1'
+                      ) {
+                        e.currentTarget.dataset.coverFallback = '1';
                         e.currentTarget.src = fallback;
+                      } else {
+                        e.currentTarget.style.display = 'none';
                       }
                     }}
                   />

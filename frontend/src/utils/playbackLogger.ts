@@ -1,4 +1,4 @@
-import { getServerBaseUrl, isStandaloneApp } from './apiConfig';
+import { getServerBaseUrl, isStandaloneApp, resolveApiUrl } from './apiConfig';
 import { getNetworkInfo } from './networkUtils';
 
 export interface PlaybackLogEntry {
@@ -40,6 +40,9 @@ function inferEventType(
   }
   if (m.includes('stall')) return 'stall';
   if (m.includes('retry') || m.includes('re-sync')) return 'retry';
+  if (m.includes('unhandled promise')) return 'promise_rejection';
+  if (m.includes('uncaught js')) return 'js_error';
+  if (m.includes('image load failed')) return 'image_error';
   if (level === 'error') return 'error';
   return category;
 }
@@ -55,7 +58,7 @@ async function flushTelemetryBatch(): Promise<void> {
 
   const batch = pendingWireEvents.splice(0, 30);
   try {
-    await fetch('/api/v1/telemetry/client-events', {
+    await fetch(resolveApiUrl('/api/v1/telemetry/client-events'), {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({ events: batch }),
@@ -162,3 +165,40 @@ export const playbackLogger = {
     };
   },
 };
+
+let globalErrorTrackingInitialized = false;
+const failedImageTimestamps = new Map<string, number>();
+
+export function initGlobalErrorTracking(): void {
+  if (globalErrorTrackingInitialized || typeof window === 'undefined') return;
+  globalErrorTrackingInitialized = true;
+
+  window.addEventListener('error', (ev: ErrorEvent) => {
+    const msg = ev.message || 'Unknown JS error';
+    const src = ev.filename ? `${ev.filename}:${ev.lineno}:${ev.colno}` : '';
+    playbackLogger.log('error', 'playback', `Uncaught JS error: ${msg}${src ? ` (${src})` : ''}`);
+  });
+
+  window.addEventListener('unhandledrejection', (ev: PromiseRejectionEvent) => {
+    const reason = ev.reason instanceof Error ? ev.reason.message : String(ev.reason || 'Unknown');
+    playbackLogger.log('error', 'network', `Unhandled promise rejection: ${reason}`);
+  });
+
+  window.addEventListener(
+    'error',
+    (ev: Event) => {
+      const target = ev.target as HTMLElement | null;
+      if (target && target.tagName === 'IMG') {
+        const src = (target as HTMLImageElement).currentSrc || (target as HTMLImageElement).src || '';
+        if (!src || src.startsWith('data:') || src.startsWith('blob:')) return;
+        const now = Date.now();
+        const last = failedImageTimestamps.get(src) || 0;
+        if (now - last < 60000) return;
+        if (failedImageTimestamps.size > 100) failedImageTimestamps.clear();
+        failedImageTimestamps.set(src, now);
+        playbackLogger.log('error', 'network', `Image load failed: ${src.slice(0, 180)}`);
+      }
+    },
+    true,
+  );
+}

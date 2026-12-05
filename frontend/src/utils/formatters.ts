@@ -1,6 +1,7 @@
 /**
  * Centralized formatting utilities for AudioHub
  */
+import { resolveApiUrl } from './apiConfig';
 
 /**
  * Formats seconds into mm:ss or h:mm:ss string.
@@ -119,6 +120,8 @@ export function resolveTrackCoverUrl(
       rawUrl = rawUrl.split('?')[0];
     } else if (rawUrl.includes('googleusercontent.com/')) {
       rawUrl = rawUrl.replace(/=w\d+-h\d+([^&\s]*)/, '=w544-h544$1');
+    } else if (rawUrl.startsWith('/')) {
+      return resolveApiUrl(rawUrl);
     }
     return rawUrl;
   }
@@ -143,7 +146,7 @@ export function resolveTrackCoverUrl(
     if (track?.title) params.set('title', track.title);
     if (track?.artist) params.set('artist', track.artist);
     const qs = params.toString();
-    return `/api/v1/tracks/${encodeURIComponent(tid)}/cover${qs ? `?${qs}` : ''}`;
+    return resolveApiUrl(`/api/v1/tracks/${encodeURIComponent(tid)}/cover${qs ? `?${qs}` : ''}`);
   }
 
   return '';

@@ -5,6 +5,9 @@ import './index.css';
 import { fetchServerBranding } from './config/branding';
 
 import { getServerBaseUrl, isStandaloneApp, resolveApiUrl } from './utils/apiConfig';
+import { initGlobalErrorTracking } from './utils/playbackLogger';
+
+initGlobalErrorTracking();
 
 // Fetch and sync custom server branding (App Name, Logo, Tagline)
 // Global API & user profile interceptor with in-flight GET coalescing + short read cache
