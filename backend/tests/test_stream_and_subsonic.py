@@ -70,17 +70,20 @@ def test_stream_rejects_anonymous_or_attributes_user(client, auth_user, sample_t
     assert anon_log.user_id is None
 
 
-def test_subsonic_ping(client):
+def test_subsonic_ping(client, auth_user):
     """
     Verifies Subsonic API endpoint (/rest/ping.view and /rest/ping) compatibility
-    for third-party clients like Symfonium, DSub, and Audinaut.
+    for third-party clients like Symfonium, Tempo, and Feishin.
     """
-    # 1. Ping with .view extension and standard Subsonic query params
+    user, _ = auth_user
+    hex_pw = "enc:" + "UserPass123".encode("utf-8").hex()
+
+    # 1. Ping with .view extension and valid encrypted password
     res_view = client.get(
         "/rest/ping.view",
         params={
-            "u": "admin",
-            "p": "enc:61646d696e",
+            "u": user.username,
+            "p": hex_pw,
             "v": "1.16.1",
             "c": "Symfonium",
             "f": "json"
@@ -95,15 +98,30 @@ def test_subsonic_ping(client):
     assert resp_body["openSubsonic"] is True
     assert resp_body["type"] == "audiohub"
 
-    # 2. Ping without .view extension
-    res_clean = client.get("/rest/ping")
+    # 2. Ping with wrong credentials returns Subsonic error code 40
+    res_bad = client.get(
+        "/rest/ping.view",
+        params={"u": user.username, "p": "wrongpass", "v": "1.16.1", "c": "Symfonium", "f": "json"}
+    )
+    assert res_bad.status_code == 200
+    bad_body = res_bad.json()["subsonic-response"]
+    assert bad_body["status"] == "failed"
+    assert bad_body["error"]["code"] == 40
+
+    # 3. Bare /rest/ping probe returns XML by default and JSON when requested
+    res_xml = client.get("/rest/ping")
+    assert res_xml.status_code == 200
+    assert "application/xml" in res_xml.headers.get("content-type", "")
+    assert 'status="ok"' in res_xml.text
+
+    res_clean = client.get("/rest/ping", params={"f": "json"})
     assert res_clean.status_code == 200
     assert res_clean.json()["subsonic-response"]["status"] == "ok"
 
-    # 3. Subsonic getLicense compatibility
+    # 4. Subsonic getLicense compatibility with apiKey
     res_license = client.get(
         "/rest/getLicense.view",
-        params={"u": "admin", "p": "test", "v": "1.16.1", "c": "DSub", "f": "json"}
+        params={"apiKey": user.subsonic_api_key, "v": "1.16.1", "c": "Tempo", "f": "json"}
     )
     assert res_license.status_code == 200
     lic_body = res_license.json()["subsonic-response"]

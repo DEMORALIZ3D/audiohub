@@ -3,10 +3,14 @@ import {
   AlertTriangle,
   ArrowDownToLine,
   Baby,
+  Check,
   CheckCircle2,
   Cookie,
+  Copy,
   Download,
   ExternalLink,
+  Eye,
+  EyeOff,
   FileText,
   Film,
   HardDrive,
@@ -116,6 +120,62 @@ export const SettingsView: React.FC = () => {
   useEffect(() => {
     fetchApkInfo();
   }, []);
+
+  // ---------------- OpenSubsonic Client Access State ----------------
+  const [subsonicKey, setSubsonicKey] = useState<string>('');
+  const [subsonicKeyVisible, setSubsonicKeyVisible] = useState(false);
+  const [regeneratingSubsonicKey, setRegeneratingSubsonicKey] = useState(false);
+  const [copiedField, setCopiedField] = useState<'url' | 'user' | 'key' | null>(null);
+
+  useEffect(() => {
+    if (!currentUser?.id) return;
+    fetch(resolveApiUrl('/api/v1/auth/subsonic-key'), {
+      headers: { 'X-User-Id': currentUser.id },
+    })
+      .then((r) => (r.ok ? r.json() : null))
+      .then((data) => {
+        if (data?.subsonic_api_key) {
+          setSubsonicKey(data.subsonic_api_key);
+        }
+      })
+      .catch(() => {});
+  }, [currentUser?.id]);
+
+  const handleCopySubsonic = (field: 'url' | 'user' | 'key', value: string) => {
+    if (!value) return;
+    navigator.clipboard?.writeText(value).catch(() => {});
+    setCopiedField(field);
+    setTimeout(() => setCopiedField((prev) => (prev === field ? null : prev)), 2000);
+  };
+
+  const handleRegenerateSubsonicKey = async () => {
+    if (!currentUser?.id) return;
+    if (!confirm('Generate a new Subsonic API key? Existing Symfonium, Tempo, or Feishin sessions will need to update their password/API key.')) {
+      return;
+    }
+    setRegeneratingSubsonicKey(true);
+    try {
+      const res = await fetch(resolveApiUrl('/api/v1/auth/subsonic-key/regenerate'), {
+        method: 'POST',
+        headers: { 'X-User-Id': currentUser.id },
+      });
+      if (res.ok) {
+        const data = await res.json();
+        setSubsonicKey(data.subsonic_api_key || '');
+        setSubsonicKeyVisible(true);
+        showFeedback('New Subsonic API key generated.');
+      } else {
+        showFeedback('Failed to regenerate Subsonic API key', 'error');
+      }
+    } catch (e: any) {
+      showFeedback(e.message || 'Network error', 'error');
+    } finally {
+      setRegeneratingSubsonicKey(false);
+    }
+  };
+
+  const subsonicServerUrl =
+    getServerBaseUrl() || (typeof window !== 'undefined' ? window.location.origin : 'http://localhost:4533');
 
   const handleApkUpload = async (e: React.ChangeEvent<HTMLInputElement>) => {
     const file = e.target.files?.[0];
@@ -1401,32 +1461,96 @@ export const SettingsView: React.FC = () => {
             </div>
           </div>
 
-          {/* Symfonium Companion */}
-          <div className="bg-[#181818] rounded-xl p-5 md:p-6 border border-white/5 shadow-xl">
-            <h2 className="text-lg md:text-xl font-bold mb-2 flex items-center gap-2">
-              <Smartphone className="w-5 h-5 text-spotify-green" />
-              <span>Symfonium Setup (Android / Android Auto)</span>
-            </h2>
-            <p className="text-xs text-spotify-gray mb-3 leading-relaxed">
-              Connect your phones via Subsonic API using your personal credentials:
-            </p>
+          {/* OpenSubsonic Client Access */}
+          <div className="bg-[#181818] rounded-xl p-5 md:p-6 border border-white/10 shadow-xl space-y-4">
+            <div className="flex flex-col sm:flex-row sm:items-center sm:justify-between gap-2 border-b border-white/10 pb-3">
+              <div>
+                <h2 className="text-lg md:text-xl font-bold flex items-center gap-2 text-white">
+                  <Key className="w-5 h-5 text-white/80" />
+                  <span>Subsonic / OpenSubsonic Client Access</span>
+                </h2>
+                <p className="text-xs text-spotify-gray mt-1 leading-relaxed">
+                  Connect Symfonium, Tempo, Feishin, or any OpenSubsonic 1.16.1 client using your
+                  username and dedicated Subsonic API key (or your normal AudioHub password).
+                </p>
+              </div>
+              <button
+                type="button"
+                onClick={handleRegenerateSubsonicKey}
+                disabled={regeneratingSubsonicKey || !currentUser}
+                className="px-3 py-1.5 rounded-md border border-white/15 bg-[#242424] hover:bg-[#2e2e2e] text-xs font-semibold text-white transition-colors flex items-center gap-1.5 disabled:opacity-50 shrink-0 self-start sm:self-auto"
+              >
+                <RefreshCw className={`w-3.5 h-3.5 ${regeneratingSubsonicKey ? 'animate-spin' : ''}`} />
+                <span>{regeneratingSubsonicKey ? 'Regenerating...' : 'Regenerate Key'}</span>
+              </button>
+            </div>
 
-            <div className="bg-[#242424] p-3.5 rounded-lg font-mono text-xs flex flex-col gap-2">
-              <div className="flex justify-between py-1 border-b border-white/5">
-                <span className="text-spotify-gray">Server Type:</span>
-                <span className="text-white font-bold">Subsonic</span>
+            <div className="bg-[#121212] border border-white/10 rounded-lg divide-y divide-white/10 text-xs">
+              <div className="flex items-center justify-between gap-3 px-3.5 py-2.5">
+                <span className="text-spotify-gray w-36 shrink-0">Server URL</span>
+                <span className="font-mono text-white truncate flex-1">{subsonicServerUrl}</span>
+                <button
+                  type="button"
+                  onClick={() => handleCopySubsonic('url', subsonicServerUrl)}
+                  className="px-2.5 py-1 rounded border border-white/15 bg-[#242424] hover:bg-[#303030] text-white/90 text-[11px] font-medium flex items-center gap-1 shrink-0"
+                >
+                  {copiedField === 'url' ? <Check className="w-3 h-3" /> : <Copy className="w-3 h-3" />}
+                  <span>{copiedField === 'url' ? 'Copied' : 'Copy'}</span>
+                </button>
               </div>
-              <div className="flex justify-between py-1 border-b border-white/5">
-                <span className="text-spotify-gray">Server URL:</span>
-                <span className="text-spotify-green select-all font-mono">
-                  {typeof window !== 'undefined' ? window.location.origin : 'http://localhost:4533'}
+
+              <div className="flex items-center justify-between gap-3 px-3.5 py-2.5">
+                <span className="text-spotify-gray w-36 shrink-0">Username</span>
+                <span className="font-mono text-white truncate flex-1">
+                  {currentUser?.username || '—'}
                 </span>
+                <button
+                  type="button"
+                  onClick={() => handleCopySubsonic('user', currentUser?.username || '')}
+                  className="px-2.5 py-1 rounded border border-white/15 bg-[#242424] hover:bg-[#303030] text-white/90 text-[11px] font-medium flex items-center gap-1 shrink-0"
+                >
+                  {copiedField === 'user' ? <Check className="w-3 h-3" /> : <Copy className="w-3 h-3" />}
+                  <span>{copiedField === 'user' ? 'Copied' : 'Copy'}</span>
+                </button>
               </div>
-              <div className="flex justify-between py-1">
-                <span className="text-spotify-gray">Credentials:</span>
-                <span className="text-white">Your Username/Email & Password</span>
+
+              <div className="flex items-center justify-between gap-3 px-3.5 py-2.5">
+                <span className="text-spotify-gray w-36 shrink-0">API Key / Password</span>
+                <span className="font-mono text-white truncate flex-1">
+                  {subsonicKey
+                    ? subsonicKeyVisible
+                      ? subsonicKey
+                      : '••••••••••••••••••••••••••••••••'
+                    : 'Loading...'}
+                </span>
+                <div className="flex items-center gap-1.5 shrink-0">
+                  <button
+                    type="button"
+                    onClick={() => setSubsonicKeyVisible((v) => !v)}
+                    aria-label={subsonicKeyVisible ? 'Hide Subsonic API key' : 'Show Subsonic API key'}
+                    className="px-2 py-1 rounded border border-white/15 bg-[#242424] hover:bg-[#303030] text-white/90 text-[11px] font-medium flex items-center gap-1"
+                  >
+                    {subsonicKeyVisible ? <EyeOff className="w-3 h-3" /> : <Eye className="w-3 h-3" />}
+                    <span>{subsonicKeyVisible ? 'Hide' : 'Show'}</span>
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => handleCopySubsonic('key', subsonicKey)}
+                    disabled={!subsonicKey}
+                    className="px-2.5 py-1 rounded border border-white/15 bg-[#242424] hover:bg-[#303030] text-white/90 text-[11px] font-medium flex items-center gap-1 disabled:opacity-50"
+                  >
+                    {copiedField === 'key' ? <Check className="w-3 h-3" /> : <Copy className="w-3 h-3" />}
+                    <span>{copiedField === 'key' ? 'Copied' : 'Copy'}</span>
+                  </button>
+                </div>
               </div>
             </div>
+
+            <p className="text-[11px] text-spotify-gray leading-relaxed">
+              In Symfonium, Tempo, or Feishin, choose <strong className="text-white">Subsonic / OpenSubsonic</strong>,
+              enter the Server URL above (no trailing <code className="text-white/80">/rest</code> needed),
+              and sign in with your Username and API Key as the password.
+            </p>
           </div>
 
           {/* Support the Project */}

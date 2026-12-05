@@ -12,6 +12,7 @@ interface NativeCastPluginInterface {
   isAvailable(): Promise<{ available: boolean }>;
   startDiscovery(): Promise<{ devices: NativeCastDevice[] }>;
   stopDiscovery(): Promise<void>;
+  openNativePicker(): Promise<void>;
   getDevices(): Promise<{ devices: NativeCastDevice[] }>;
   connect(opts: { routeId: string }): Promise<{ connected: boolean; deviceName: string }>;
   disconnect(): Promise<void>;

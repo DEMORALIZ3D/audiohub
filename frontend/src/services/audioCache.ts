@@ -4,7 +4,46 @@ const CACHE_NAME = 'audiohub-audio-v1';
 const META_DB_NAME = 'audiohub_audio_cache_meta';
 const META_DB_VERSION = 1;
 const STORE_NAME = 'entries';
-const MAX_CACHE_BYTES = 250 * 1024 * 1024; // 250 MB rolling cap
+const MAX_CACHE_BYTES = 500 * 1024 * 1024; // 500 MB rolling LRU cache
+const CHUNK_SIZE = 256 * 1024; // 256 KB resumable chunks
+const RETRY_DELAYS_MS = [500, 1500, 3000];
+
+const recentKbpsSamples: number[] = [];
+
+export function recordBandwidthSample(bytes: number, elapsedMs: number): void {
+  if (bytes < 4096 || elapsedMs <= 0) return;
+  const kbps = bytes / 1024 / (elapsedMs / 1000);
+  if (!Number.isFinite(kbps) || kbps <= 0) return;
+  recentKbpsSamples.push(kbps);
+  if (recentKbpsSamples.length > 6) {
+    recentKbpsSamples.shift();
+  }
+}
+
+export function getMeasuredBandwidthKbps(): number | null {
+  if (recentKbpsSamples.length === 0) return null;
+  const sum = recentKbpsSamples.reduce((a, b) => a + b, 0);
+  return sum / recentKbpsSamples.length;
+}
+
+export function shouldUseLowQualityStream(): boolean {
+  if (typeof navigator === 'undefined') return false;
+  const nav = navigator as any;
+  const conn = nav.connection || nav.mozConnection || nav.webkitConnection;
+  if (conn) {
+    if (conn.saveData === true) return true;
+    const eff = String(conn.effectiveType || '').toLowerCase();
+    if (eff === 'slow-2g' || eff === '2g' || eff === '3g') return true;
+    if (typeof conn.downlink === 'number' && conn.downlink > 0 && conn.downlink < 1.5) {
+      return true;
+    }
+  }
+  const measured = getMeasuredBandwidthKbps();
+  if (measured !== null && measured < 250) {
+    return true;
+  }
+  return false;
+}
 
 interface CacheMetaEntry {
   id: string;
@@ -129,6 +168,45 @@ export async function getCachedAudioBlobUrl(trackId: string): Promise<string | n
   }
 }
 
+async function fetchWithRetry(
+  url: string,
+  headers: Record<string, string>,
+  signal?: AbortSignal,
+): Promise<Response | null> {
+  for (let attempt = 0; attempt <= RETRY_DELAYS_MS.length; attempt++) {
+    if (signal?.aborted) return null;
+    try {
+      const res = await fetch(url, {
+        mode: 'cors',
+        credentials: 'omit',
+        headers,
+        signal,
+      });
+      if (res.ok || res.status === 206) {
+        return res;
+      }
+      if (res.status >= 400 && res.status < 500 && res.status !== 408 && res.status !== 429) {
+        return null;
+      }
+    } catch {
+      if (signal?.aborted) return null;
+    }
+    if (attempt < RETRY_DELAYS_MS.length) {
+      await new Promise((r) => setTimeout(r, RETRY_DELAYS_MS[attempt]));
+    }
+  }
+  return null;
+}
+
+function parseContentRangeTotal(headerVal: string | null): number | null {
+  if (!headerVal) return null;
+  const slashIdx = headerVal.lastIndexOf('/');
+  if (slashIdx === -1) return null;
+  const totalStr = headerVal.slice(slashIdx + 1).trim();
+  const total = Number(totalStr);
+  return Number.isFinite(total) && total > 0 ? total : null;
+}
+
 export async function cacheTrackAudio(
   trackId: string,
   streamUrl: string,
@@ -147,28 +225,84 @@ export async function cacheTrackAudio(
 
   const task = (async () => {
     try {
-      const res = await fetch(streamUrl, {
-        mode: 'cors',
-        credentials: 'omit',
+      const t0 = performance.now();
+      const firstRes = await fetchWithRetry(
+        streamUrl,
+        { Range: `bytes=0-${CHUNK_SIZE - 1}` },
         signal,
-      });
-      if (!res.ok || res.status !== 200) return false;
-      const ctype = (res.headers.get('content-type') || '').toLowerCase();
+      );
+      if (!firstRes) return false;
+
+      const ctype = (firstRes.headers.get('content-type') || 'audio/mp4').toLowerCase();
       if (ctype && !ctype.startsWith('audio/') && !ctype.includes('octet-stream') && !ctype.startsWith('video/')) {
         return false;
       }
 
-      const clone = res.clone();
-      const blob = await res.blob();
-      if (!blob || blob.size < 1024) return false;
+      let finalBlob: Blob | null = null;
+
+      if (firstRes.status === 200) {
+        const blob = await firstRes.blob();
+        recordBandwidthSample(blob.size, performance.now() - t0);
+        if (blob.size >= 1024) finalBlob = blob;
+      } else if (firstRes.status === 206) {
+        const totalSize = parseContentRangeTotal(firstRes.headers.get('content-range'));
+        const firstBuf = await firstRes.arrayBuffer();
+        recordBandwidthSample(firstBuf.byteLength, performance.now() - t0);
+
+        if (totalSize && firstBuf.byteLength > 0) {
+          const chunks: BlobPart[] = [firstBuf];
+          let offset = firstBuf.byteLength;
+
+          while (offset < totalSize) {
+            if (signal?.aborted) return false;
+            const end = Math.min(offset + CHUNK_SIZE - 1, totalSize - 1);
+            const ct0 = performance.now();
+            const chunkRes = await fetchWithRetry(
+              streamUrl,
+              { Range: `bytes=${offset}-${end}` },
+              signal,
+            );
+            if (!chunkRes) break;
+            const buf = await chunkRes.arrayBuffer();
+            recordBandwidthSample(buf.byteLength, performance.now() - ct0);
+            if (buf.byteLength === 0) break;
+            chunks.push(buf);
+            offset += buf.byteLength;
+          }
+
+          if (offset >= totalSize) {
+            finalBlob = new Blob(chunks, { type: ctype || 'audio/mp4' });
+          }
+        }
+      }
+
+      // Fallback to single fetch if server didn't provide Content-Range total
+      if (!finalBlob && !signal?.aborted) {
+        const ft0 = performance.now();
+        const fullRes = await fetchWithRetry(streamUrl, {}, signal);
+        if (fullRes && fullRes.status === 200) {
+          const blob = await fullRes.blob();
+          recordBandwidthSample(blob.size, performance.now() - ft0);
+          if (blob.size >= 1024) finalBlob = blob;
+        }
+      }
+
+      if (!finalBlob || finalBlob.size < 1024) return false;
 
       const cache = await caches.open(CACHE_NAME);
-      await cache.put(cacheKeyUrl(trackId), clone);
+      const cachedResp = new Response(finalBlob, {
+        status: 200,
+        headers: {
+          'Content-Type': finalBlob.type || 'audio/mp4',
+          'Content-Length': String(finalBlob.size),
+        },
+      });
+      await cache.put(cacheKeyUrl(trackId), cachedResp);
 
       const now = Date.now();
       await putMetaEntry({
         id: trackId,
-        size: blob.size,
+        size: finalBlob.size,
         cachedAt: now,
         lastAccessedAt: now,
       });
@@ -190,7 +324,7 @@ export function prefetchUpcomingTracks(
   getStreamUrl: (track: Track) => string,
 ): void {
   if (typeof caches === 'undefined') return;
-  const targets = upcomingTracks.filter((t) => t && t.id).slice(0, 2);
+  const targets = upcomingTracks.filter((t) => t && t.id).slice(0, 3);
   if (targets.length === 0) return;
 
   const targetIds = targets.map((t) => t.id);

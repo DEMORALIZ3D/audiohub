@@ -2,6 +2,7 @@ import os
 import hmac
 import hashlib
 import json
+import secrets
 import httpx
 from pathlib import Path
 from typing import Optional
@@ -124,7 +125,8 @@ async def create_user(
         role=data.role,
         is_admin=(data.role in ["admin", "super_admin"]),
         is_under_13=data.is_under_13,
-        is_active=True
+        is_active=True,
+        subsonic_api_key=secrets.token_hex(16)
     )
     db.add(new_user)
     db.commit()

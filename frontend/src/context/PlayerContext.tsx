@@ -5,6 +5,7 @@ import {
   cacheTrackAudio,
   getCachedAudioBlobUrl,
   prefetchUpcomingTracks,
+  shouldUseLowQualityStream,
 } from '../services/audioCache';
 import { getDownloadedBlob } from '../services/offlineStorage';
 import type {
@@ -1152,7 +1153,11 @@ export const PlayerProvider: React.FC<{ children: React.ReactNode }> = ({ childr
 
   // Helper to build canonical stream URL including user identification
   const getStreamUrl = (track: Track, extraParams?: Record<string, string | number>): string => {
-    return buildStreamUrl(track, extraParams);
+    const mergedParams: Record<string, string | number> = { ...(extraParams || {}) };
+    if (mergedParams.quality === undefined && shouldUseLowQualityStream()) {
+      mergedParams.quality = 'low';
+    }
+    return buildStreamUrl(track, Object.keys(mergedParams).length > 0 ? mergedParams : undefined);
   };
 
   // Helper to check if dual-deck crossfade is safe in the current environment
@@ -1414,7 +1419,12 @@ export const PlayerProvider: React.FC<{ children: React.ReactNode }> = ({ childr
           currentDeck.src = localBlobUrl;
           playbackLogger.log('success', 'cache', `Instant cache playback: "${nextTrack.title}"`);
         } else {
-          currentDeck.src = getStreamUrl(nextTrack);
+          const streamUrl = getStreamUrl(nextTrack);
+          currentDeck.src = streamUrl;
+          if (bgCacheTrackIdRef.current !== nextTrack.id) {
+            bgCacheTrackIdRef.current = nextTrack.id;
+            void cacheTrackAudio(nextTrack.id, streamUrl);
+          }
         }
         currentDeck.load();
         safePlayDeck(currentDeck, nextTrack);
@@ -1631,17 +1641,17 @@ export const PlayerProvider: React.FC<{ children: React.ReactNode }> = ({ childr
           lastWatchdogTimeRef.current = cur;
           lastProgressWallRef.current = now;
 
-          // Rolling lookahead prefetch of next 2 tracks once current track reaches 20% or 15s
+          // Rolling lookahead prefetch of next 3 tracks once current track reaches 10% or 8s
           const curTrack = currentTrackRef.current;
           if (
             curTrack &&
             rollingPrefetchTrackIdRef.current !== curTrack.id &&
-            ((dur > 10 && cur / dur >= 0.2) || cur >= 15)
+            ((dur > 10 && cur / dur >= 0.1) || cur >= 8)
           ) {
             rollingPrefetchTrackIdRef.current = curTrack.id;
             const upcoming = queueRef.current.slice(
               queueIndexRef.current + 1,
-              queueIndexRef.current + 3,
+              queueIndexRef.current + 4,
             );
             if (upcoming.length > 0) {
               prefetchUpcomingTracks(upcoming, (t) => getStreamUrl(t));

@@ -1,4 +1,5 @@
 from typing import Optional
+import secrets
 from fastapi import APIRouter, Depends, HTTPException, status
 from sqlalchemy.orm import Session
 from pydantic import BaseModel
@@ -116,7 +117,8 @@ def perform_setup(data: SetupRequest, db: Session = Depends(get_db)):
         role="super_admin",
         is_admin=True,
         is_under_13=False,
-        is_active=True
+        is_active=True,
+        subsonic_api_key=secrets.token_hex(16)
     )
     db.add(super_admin)
     db.commit()

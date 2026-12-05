@@ -1,4 +1,5 @@
 import uuid
+import secrets
 from datetime import datetime, timezone
 from sqlalchemy import Column, String, Integer, Float, Boolean, DateTime, ForeignKey, Text, Index
 from sqlalchemy.orm import relationship
@@ -22,6 +23,7 @@ class User(Base):
     created_at = Column(DateTime, default=utc_now)
     last_login_at = Column(DateTime, nullable=True)
     last_playback_state = Column(Text, nullable=True)  # JSON-serialized playback session state
+    subsonic_api_key = Column(String(64), nullable=True, index=True, default=lambda: secrets.token_hex(16))
 
     liked_songs = relationship("LikedSong", back_populates="user", cascade="all, delete-orphan")
     playlists = relationship("Playlist", back_populates="user", cascade="all, delete-orphan")

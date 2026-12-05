@@ -45,3 +45,25 @@ def test_missing_apk_returns_404_not_html(client, monkeypatch, tmp_path):
     res = client.get("/audiohub.apk")
     assert res.status_code == 404
     assert "text/html" not in (res.headers.get("content-type") or "").lower()
+
+
+def test_stream_quality_low_passes_quality_and_serves_range(client, auth_user, sample_track, sample_audio_file, monkeypatch):
+    _, headers = auth_user
+    captured_qualities = []
+
+    from app.services.audio_streamer import audio_streamer
+    orig_stream_track = audio_streamer.stream_track
+
+    async def spy_stream_track(track, request, db, force_refresh=False, quality="normal"):
+        captured_qualities.append(quality)
+        return await orig_stream_track(track, request, db, force_refresh=force_refresh, quality=quality)
+
+    monkeypatch.setattr(audio_streamer, "stream_track", spy_stream_track)
+
+    res = client.get(
+        f"/api/v1/stream/{sample_track.id}?quality=low",
+        headers={**headers, "Range": "bytes=0-127"},
+    )
+    assert res.status_code == 206
+    assert len(res.content) == 128
+    assert captured_qualities == ["low"]

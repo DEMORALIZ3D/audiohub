@@ -205,14 +205,18 @@ class AudioStreamerService:
         self,
         source_id: str,
         query: Optional[str] = None,
-        force_refresh: bool = False
+        force_refresh: bool = False,
+        quality: str = "normal",
     ) -> Tuple[str, str, Dict[str, str]]:
         """
         Extract direct CDN audio stream URL using yt-dlp.
         Returns (stream_url, format_ext, http_headers).
+        When quality == 'low', prefers 48-72 kbps low-bandwidth audio formats.
         """
         now = time.time()
-        cache_key = source_id or f"q:{query}"
+        eff_quality = "low" if (quality or "").lower() == "low" else "normal"
+        base_key = source_id or f"q:{query}"
+        cache_key = f"{base_key}:low" if eff_quality == "low" else base_key
         if not force_refresh and cache_key in _stream_url_cache:
             url, ext, headers, expiry = _stream_url_cache[cache_key]
             if now < expiry:
@@ -222,8 +226,12 @@ class AudioStreamerService:
         if query and not source_id:
             target = f"ytsearch1:{query}"
 
+        opts = dict(self.ydl_opts)
+        if eff_quality == "low":
+            opts["format"] = "bestaudio[abr<=72][ext=m4a]/bestaudio[abr<=72]/worstaudio[abr>=40]/bestaudio[ext=m4a]/bestaudio/best"
+
         def _extract():
-            with YoutubeDL(self.ydl_opts) as ydl:
+            with YoutubeDL(opts) as ydl:
                 info = ydl.extract_info(target, download=False)
                 if "entries" in info:
                     if not info["entries"]:
@@ -247,7 +255,7 @@ class AudioStreamerService:
             raise HTTPException(status_code=502, detail=f"Audio resolution failed: {str(e)}")
 
 
-    async def resolve_audio_source(self, track: Track, db) -> Tuple[str, str, Dict[str, str]]:
+    async def resolve_audio_source(self, track: Track, db, quality: str = "normal") -> Tuple[str, str, Dict[str, str]]:
         """
         Ensures track has a valid YouTube video ID and returns (stream_url, ext, headers).
         Uses a per-track lock so concurrent prefetch + stream requests never spawn duplicate yt-dlp calls.
@@ -259,9 +267,9 @@ class AudioStreamerService:
                 db.refresh(track)
             except Exception:
                 pass
-            return await self._resolve_audio_source_locked(track, db)
+            return await self._resolve_audio_source_locked(track, db, quality=quality)
 
-    async def _resolve_audio_source_locked(self, track: Track, db) -> Tuple[str, str, Dict[str, str]]:
+    async def _resolve_audio_source_locked(self, track: Track, db, quality: str = "normal") -> Tuple[str, str, Dict[str, str]]:
         # If track has completely missing title/artist, try to rescue metadata from Deezer or YouTube
         is_unknown = not track.title or track.title == "Unknown Track" or not track.artist or track.artist == "Unknown Artist"
         clean_dz_id = (track.source_id or track.id).replace("dz_", "").replace("yt_", "")
@@ -318,7 +326,7 @@ class AudioStreamerService:
         )
         if has_cached_yt:
             try:
-                return await self.get_stream_url(track.source_id)
+                return await self.get_stream_url(track.source_id, quality=quality)
             except Exception as e:
                 logger.warning(f"Cached YouTube source {track.source_id} failed extraction, will search: {e}")
 
@@ -429,15 +437,15 @@ class AudioStreamerService:
                 db.commit()
             except Exception:
                 pass
-            return await self.get_stream_url(yt_matched_id)
+            return await self.get_stream_url(yt_matched_id, quality=quality)
 
         # 3. Last fallback: ytsearch with yt-dlp using refined query
         logger.info(f"Falling back to ytsearch for: {primary_query}")
         try:
-            return await self.get_stream_url("", query=f"{primary_artist} - {clean_title} audio")
+            return await self.get_stream_url("", query=f"{primary_artist} - {clean_title} audio", quality=quality)
         except Exception:
             # Fallback to searching clean_title alone
-            return await self.get_stream_url("", query=f"{clean_title} audio")
+            return await self.get_stream_url("", query=f"{clean_title} audio", quality=quality)
 
     async def prefetch_tracks(self, track_ids: List[str], session_factory):
         """
@@ -570,12 +578,15 @@ class AudioStreamerService:
             return setting.value
         return settings.DEFAULT_STORAGE_MODE
 
-    async def stream_track(self, track: Track, request: Request, db, force_refresh: bool = False):
+    async def stream_track(self, track: Track, request: Request, db, force_refresh: bool = False, quality: str = "normal"):
         """
         Handle streaming with full HTTP 206 Partial Content (Range requests).
         If cached locally or user uploaded, serves directly from disk with kernel sendfile via FileResponse.
         If remote, proxies live audio stream from CDN with automatic mid-stream Range recovery.
         """
+        eff_quality = "low" if (quality or "").lower() == "low" else "normal"
+        head_cache_key = f"{track.id}:low" if eff_quality == "low" else track.id
+
         # 1. Check if track exists locally on disk (cached or uploaded)
         if (track.is_cached or track.is_uploaded) and track.local_path and os.path.exists(track.local_path):
             file_path = Path(track.local_path)
@@ -594,11 +605,13 @@ class AudioStreamerService:
         # 2. Track is remote: resolve stream URL
         if force_refresh:
             _head_chunk_cache.pop(track.id, None)
+            _head_chunk_cache.pop(f"{track.id}:low", None)
             if track.source_id:
                 _stream_url_cache.pop(track.source_id, None)
+                _stream_url_cache.pop(f"{track.source_id}:low", None)
 
         try:
-            stream_url, ext, upstream_headers_extra = await self.resolve_audio_source(track, db)
+            stream_url, ext, upstream_headers_extra = await self.resolve_audio_source(track, db, quality=eff_quality)
         except Exception as e:
             logger.error(f"Could not resolve audio for '{track.artist} - {track.title}': {e}")
             raise HTTPException(
@@ -611,7 +624,7 @@ class AudioStreamerService:
         # 3. Serve from 256KB head cache for instant 0ms byte-0 start if available
         raw_range = request.headers.get("Range")
         client_range = raw_range or "bytes=0-"
-        cached_head = _head_chunk_cache.get(track.id) if not force_refresh else None
+        cached_head = _head_chunk_cache.get(head_cache_key) if not force_refresh else None
         if (
             cached_head
             and client_range in ("bytes=0-", "")
@@ -668,7 +681,7 @@ class AudioStreamerService:
                             resp = await client.send(req, stream=True)
                             if resp.status_code == 403 and track.source_id:
                                 await resp.aclose()
-                                stream_url, _, _ = await self.get_stream_url(track.source_id, force_refresh=True)
+                                stream_url, _, _ = await self.get_stream_url(track.source_id, force_refresh=True, quality=eff_quality)
                                 req = client.build_request("GET", stream_url, headers=req_hdrs)
                                 resp = await client.send(req, stream=True)
                             if resp.status_code not in [200, 206]:
@@ -726,7 +739,8 @@ class AudioStreamerService:
                     await upstream_resp.aclose()
                     logger.info(f"Stream URL returned 403 Forbidden. Forcing fresh extraction for {track.source_id} (attempt {attempt+1})...")
                     _stream_url_cache.pop(track.source_id, None)
-                    stream_url, ext, upstream_headers_extra = await self.get_stream_url(track.source_id, force_refresh=True)
+                    _stream_url_cache.pop(f"{track.source_id}:low", None)
+                    stream_url, ext, upstream_headers_extra = await self.get_stream_url(track.source_id, force_refresh=True, quality=eff_quality)
                     if upstream_headers_extra:
                         for k, v in upstream_headers_extra.items():
                             if k.lower() not in ["range", "host", "connection"]:

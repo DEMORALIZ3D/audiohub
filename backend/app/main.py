@@ -6,6 +6,7 @@ from starlette.middleware.gzip import GZipMiddleware
 from fastapi.staticfiles import StaticFiles
 from pathlib import Path
 import logging
+import secrets
 
 from .config import settings
 from .database import engine, Base, SessionLocal
@@ -35,6 +36,7 @@ def init_db_defaults():
             ("tracks", "uploader_id", "VARCHAR(36)"),
             ("tracks", "is_private", "BOOLEAN DEFAULT 0"),
             ("users", "last_playback_state", "TEXT"),
+            ("users", "subsonic_api_key", "VARCHAR(64)"),
         ]
         for table, col, col_def in migrations:
             try:
@@ -42,6 +44,13 @@ def init_db_defaults():
                 db.commit()
             except Exception:
                 db.rollback()
+
+        # Backfill OpenSubsonic API keys for existing users
+        missing_key_users = db.query(User).filter(User.subsonic_api_key.is_(None)).all()
+        if missing_key_users:
+            for u in missing_key_users:
+                u.subsonic_api_key = secrets.token_hex(16)
+            db.commit()
 
 
         # 1. Default storage mode setting
@@ -105,7 +114,7 @@ class SelectiveGZipMiddleware:
             has_range = b"range" in headers
             if (
                 has_range
-                or path.startswith(("/api/v1/stream", "/rest/stream", "/api/v1/download/"))
+                or path.startswith(("/api/v1/stream", "/rest/stream", "/rest/download", "/rest/getCoverArt", "/api/v1/download/"))
                 or path.endswith((".apk", ".wgt", ".ipk"))
             ):
                 await self.app(scope, receive, send)

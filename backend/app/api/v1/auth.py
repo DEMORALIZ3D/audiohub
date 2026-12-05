@@ -659,3 +659,38 @@ def save_playback_state(
     db.commit()
     return {"success": True, "updated_at": data["updated_at"]}
 
+
+@router.get("/subsonic-key")
+def get_subsonic_key(
+    user: User = Depends(get_current_user),
+    db: Session = Depends(get_db)
+):
+    """
+    Return the current user's Subsonic / OpenSubsonic API key (generating one if missing).
+    """
+    if not user.subsonic_api_key:
+        user.subsonic_api_key = secrets.token_hex(16)
+        db.commit()
+        db.refresh(user)
+    return {
+        "username": user.username,
+        "subsonic_api_key": user.subsonic_api_key,
+    }
+
+
+@router.post("/subsonic-key/regenerate")
+def regenerate_subsonic_key(
+    user: User = Depends(get_current_user),
+    db: Session = Depends(get_db)
+):
+    """
+    Rotate the current user's Subsonic / OpenSubsonic API key.
+    """
+    user.subsonic_api_key = secrets.token_hex(16)
+    db.commit()
+    db.refresh(user)
+    return {
+        "username": user.username,
+        "subsonic_api_key": user.subsonic_api_key,
+    }
+

@@ -1309,4 +1309,145 @@ class MetadataService:
 
         return None
 
+    async def get_yt_mood_categories(self) -> List[Dict[str, Any]]:
+        """Fetch YouTube Music mood & genre categories cached for 12h."""
+        async def _fetch() -> List[Dict[str, Any]]:
+            try:
+                raw = await run_ytm("get_mood_categories", timeout=8.0)
+                if not isinstance(raw, dict):
+                    return []
+                out: List[Dict[str, Any]] = []
+                for section, items in raw.items():
+                    if not isinstance(items, list):
+                        continue
+                    for it in items:
+                        title = (it.get("title") or "").strip()
+                        params = (it.get("params") or "").strip()
+                        if title and params:
+                            out.append({
+                                "title": title,
+                                "params": params,
+                                "section": section,
+                            })
+                return out
+            except Exception as e:
+                logger.warning(f"Failed to fetch YT mood categories: {e}")
+                return []
+
+        return await cache_service.get_or_fetch(
+            "yt_mood_categories_v1",
+            ttl_seconds=43200,
+            fetcher=_fetch,
+            stale_ok=True,
+            validator=lambda v: isinstance(v, list) and len(v) > 0,
+        ) or []
+
+    async def get_yt_mood_playlists(self, params: str) -> List[Dict[str, Any]]:
+        """Fetch playlists for a specific YouTube Music mood/genre params token, cached 6h."""
+        if not params:
+            return []
+
+        async def _fetch() -> List[Dict[str, Any]]:
+            try:
+                raw = await run_ytm("get_mood_playlists", params, timeout=8.0)
+                if not isinstance(raw, list):
+                    return []
+                playlists: List[Dict[str, Any]] = []
+                for item in raw:
+                    pid = item.get("playlistId") or item.get("browseId") or ""
+                    if not pid:
+                        continue
+                    thumbs = item.get("thumbnails", [])
+                    cover_url = thumbs[-1].get("url", "") if thumbs else ""
+                    playlists.append({
+                        "id": f"yt_playlist_{pid}",
+                        "source_id": pid,
+                        "source_type": "youtube",
+                        "title": item.get("title", "Mood Playlist"),
+                        "subtitle": item.get("description") or item.get("author") or "YouTube Music",
+                        "cover_url": cover_url,
+                    })
+                return playlists
+            except Exception as e:
+                logger.warning(f"Failed to fetch YT mood playlists for {params}: {e}")
+                return []
+
+        return await cache_service.get_or_fetch(
+            f"yt_mood_pl_{params}",
+            ttl_seconds=21600,
+            fetcher=_fetch,
+            stale_ok=True,
+            validator=lambda v: isinstance(v, list) and len(v) > 0,
+        ) or []
+
+    async def get_yt_charts(self, country: str = "ZZ") -> Dict[str, Any]:
+        """Fetch YouTube Music charts (songs/videos/artists) cached for 3h."""
+        clean_country = (country or "ZZ").upper()
+
+        async def _fetch() -> Dict[str, Any]:
+            result: Dict[str, Any] = {"songs": [], "artists": [], "playlists": []}
+            try:
+                raw = await run_ytm("get_charts", clean_country, timeout=8.0)
+                if not isinstance(raw, dict):
+                    return result
+
+                song_items = []
+                for key in ("songs", "trending", "videos"):
+                    sec = raw.get(key)
+                    if isinstance(sec, dict) and isinstance(sec.get("items"), list):
+                        song_items.extend(sec["items"])
+                    elif isinstance(sec, list):
+                        song_items.extend(sec)
+
+                seen_vids = set()
+                for t in song_items:
+                    vid = t.get("videoId")
+                    if not vid or vid in seen_vids:
+                        continue
+                    seen_vids.add(vid)
+                    thumbs = t.get("thumbnails", [])
+                    cover_url = thumbs[-1].get("url", "") if thumbs else ""
+                    artists = t.get("artists", [])
+                    artist_str = ", ".join(a.get("name", "") for a in artists if a.get("name")) or "Unknown Artist"
+                    dur = t.get("duration_seconds") or 0
+                    result["songs"].append({
+                        "id": f"yt_{vid}",
+                        "title": t.get("title", "Unknown Track"),
+                        "artist": artist_str,
+                        "album": t.get("album", {}).get("name", "") if isinstance(t.get("album"), dict) else "Charts",
+                        "duration_seconds": dur,
+                        "cover_url": cover_url,
+                        "source_type": "youtube",
+                        "source_id": vid,
+                    })
+
+                art_sec = raw.get("artists")
+                art_items = art_sec.get("items", []) if isinstance(art_sec, dict) else (art_sec if isinstance(art_sec, list) else [])
+                for a in art_items:
+                    bid = a.get("browseId")
+                    if not bid:
+                        continue
+                    thumbs = a.get("thumbnails", [])
+                    pic = thumbs[-1].get("url", "") if thumbs else ""
+                    result["artists"].append({
+                        "id": f"yt_artist_{bid}",
+                        "artist_id": bid,
+                        "name": a.get("title") or a.get("name") or "Unknown Artist",
+                        "picture_url": pic,
+                        "fan_count": 0,
+                    })
+                return result
+            except Exception as e:
+                logger.warning(f"Failed to fetch YT charts for {clean_country}: {e}")
+                return result
+
+        return await cache_service.get_or_fetch(
+            f"yt_charts_{clean_country}",
+            ttl_seconds=10800,
+            fetcher=_fetch,
+            stale_ok=True,
+            validator=lambda v: isinstance(v, dict) and (len(v.get("songs", [])) > 0 or len(v.get("artists", [])) > 0),
+        ) or {"songs": [], "artists": [], "playlists": []}
+
+
 metadata_service = MetadataService()

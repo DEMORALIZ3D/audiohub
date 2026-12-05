@@ -127,6 +127,7 @@ async def stream_audio(
     cover_url: Optional[str] = None,
     retry: Optional[int] = None,
     force_refresh: bool = False,
+    quality: Optional[str] = Query(None, description="Audio quality: 'normal' or 'low'"),
     user_id: Optional[str] = Query(None),
     token: Optional[str] = Query(None),
     x_user_id: Optional[str] = Header(None, alias="X-User-Id"),
@@ -297,8 +298,15 @@ async def stream_audio(
 
         background_tasks.add_task(_record_stream_activity)
 
+    eff_quality = "low" if (quality or "").strip().lower() == "low" else "normal"
     try:
-        return await audio_streamer.stream_track(track, request, db, force_refresh=bool(force_refresh or retry))
+        return await audio_streamer.stream_track(
+            track,
+            request,
+            db,
+            force_refresh=bool(force_refresh or retry),
+            quality=eff_quality,
+        )
     except Exception as e:
         diagnostic_logger.log_event(
             source="stream",
