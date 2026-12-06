@@ -1,12 +1,16 @@
 package com.audiohub.music;
 
+import android.Manifest;
 import android.content.Intent;
+import android.content.pm.PackageManager;
 import android.graphics.Color;
 import android.os.Build;
 import android.os.Bundle;
 import android.view.Window;
 import android.webkit.WebSettings;
 import android.webkit.WebView;
+import androidx.core.app.ActivityCompat;
+import androidx.core.content.ContextCompat;
 import androidx.core.view.WindowCompat;
 import androidx.core.view.WindowInsetsControllerCompat;
 import com.getcapacitor.BridgeActivity;
@@ -15,6 +19,7 @@ public class MainActivity extends BridgeActivity {
     @Override
     public void onCreate(Bundle savedInstanceState) {
         registerPlugin(NativeCastPlugin.class);
+        registerPlugin(NativeMediaControlsPlugin.class);
         super.onCreate(savedInstanceState);
 
         try {
@@ -34,6 +39,20 @@ public class MainActivity extends BridgeActivity {
 
         configureWebViewForContinuousAudio();
         startPlaybackForegroundService();
+        requestNotificationPermissionIfNeeded();
+    }
+
+    private void requestNotificationPermissionIfNeeded() {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+            if (ContextCompat.checkSelfPermission(this, Manifest.permission.POST_NOTIFICATIONS)
+                != PackageManager.PERMISSION_GRANTED) {
+                ActivityCompat.requestPermissions(
+                    this,
+                    new String[] { Manifest.permission.POST_NOTIFICATIONS },
+                    4533
+                );
+            }
+        }
     }
 
     private void configureWebViewForContinuousAudio() {
@@ -67,8 +86,18 @@ public class MainActivity extends BridgeActivity {
     @Override
     public void onPause() {
         super.onPause();
-        // Prevent Capacitor's default BridgeActivity.onPause() from suspending WebView JS timers
-        // and HTML5 <audio> track transitions when the phone screen is locked or app is backgrounded.
+        keepWebViewAudioAlive();
+    }
+
+    @Override
+    public void onStop() {
+        super.onStop();
+        keepWebViewAudioAlive();
+    }
+
+    private void keepWebViewAudioAlive() {
+        // Prevent Capacitor's default BridgeActivity.onPause()/onStop() from suspending WebView JS timers
+        // and HTML5 <audio> track transitions when the phone screen is locked or user switches apps.
         try {
             if (getBridge() != null && getBridge().getWebView() != null) {
                 WebView webView = getBridge().getWebView();

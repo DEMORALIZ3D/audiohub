@@ -54,3 +54,17 @@ if ($ApkSigner) {
 New-Item -ItemType Directory -Force -Path $OutApkDir | Out-Null
 Copy-Item -Path $BuiltApk -Destination $OutApkPath -Force
 Write-Host "==> Release APK copied to $OutApkPath"
+
+$GradleText = Get-Content (Join-Path $AndroidDir "app\build.gradle") -Raw
+$VersionCode = if ($GradleText -match 'versionCode\s+(\d+)') { [int]$Matches[1] } else { $null }
+$VersionName = if ($GradleText -match 'versionName\s+"([^"]+)"') { $Matches[1] } else { $null }
+$ApkHash = (Get-FileHash -Path $OutApkPath -Algorithm SHA256).Hash.ToLower()
+$MetaJson = @{
+    filename = "audiohub.apk"
+    version_code = $VersionCode
+    version_name = $VersionName
+    sha256 = $ApkHash
+} | ConvertTo-Json
+$MetaPath = Join-Path $OutApkDir "apk_meta.json"
+[System.IO.File]::WriteAllText($MetaPath, $MetaJson, [System.Text.UTF8Encoding]::new($false))
+Write-Host "==> APK metadata written to $MetaPath (v$VersionName / code $VersionCode / $($ApkHash.Substring(0, 12)))"

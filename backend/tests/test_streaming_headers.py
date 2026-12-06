@@ -67,3 +67,26 @@ def test_stream_quality_low_passes_quality_and_serves_range(client, auth_user, s
     assert res.status_code == 206
     assert len(res.content) == 128
     assert captured_qualities == ["low"]
+
+
+def test_apk_info_includes_version_and_sha256(client, monkeypatch, tmp_path):
+    import json
+    from app import main as app_main
+
+    apk_path = tmp_path / "audiohub.apk"
+    apk_bytes = b"PK\x03\x04dummy-apk-payload"
+    apk_path.write_bytes(apk_bytes)
+    (tmp_path / "apk_meta.json").write_text(
+        json.dumps({"version_code": 5, "version_name": "1.3.0"}),
+        encoding="utf-8",
+    )
+    monkeypatch.setattr(app_main, "find_apk_file", lambda: apk_path)
+
+    res = client.get("/api/v1/download/apk/info")
+    assert res.status_code == 200
+    data = res.json()
+    assert data["available"] is True
+    assert data["version_code"] == 5
+    assert data["version_name"] == "1.3.0"
+    assert len(data["sha256"]) == 64
+    assert data["sha256_short"] == data["sha256"][:12]

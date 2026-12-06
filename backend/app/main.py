@@ -5,6 +5,8 @@ from fastapi.middleware.cors import CORSMiddleware
 from starlette.middleware.gzip import GZipMiddleware
 from fastapi.staticfiles import StaticFiles
 from pathlib import Path
+import hashlib
+import json
 import logging
 import secrets
 
@@ -328,17 +330,59 @@ def find_webos_file():
                 return p
     return None
 
+_apk_meta_cache = {}
+
+def _get_apk_metadata(apk: Path) -> dict:
+    st = apk.stat()
+    meta_file = apk.parent / "apk_meta.json"
+    meta_mtime = meta_file.stat().st_mtime_ns if meta_file.exists() else 0
+    cache_key = (str(apk), st.st_mtime_ns, st.st_size, meta_mtime)
+    if cache_key in _apk_meta_cache:
+        return _apk_meta_cache[cache_key]
+
+    h = hashlib.sha256()
+    with open(apk, "rb") as f:
+        for chunk in iter(lambda: f.read(262144), b""):
+            h.update(chunk)
+    sha256 = h.hexdigest()
+
+    version_code = None
+    version_name = None
+    if meta_file.exists():
+        try:
+            sidecar = json.loads(meta_file.read_text(encoding="utf-8"))
+            version_code = sidecar.get("version_code")
+            version_name = sidecar.get("version_name")
+        except Exception:
+            pass
+
+    res = {
+        "sha256": sha256,
+        "sha256_short": sha256[:12],
+        "version_code": version_code,
+        "version_name": version_name,
+    }
+    _apk_meta_cache.clear()
+    _apk_meta_cache[cache_key] = res
+    return res
+
 @app.get("/api/v1/download/apk/info")
 def get_apk_info():
     apk = find_apk_file()
     if apk:
-        size_bytes = apk.stat().st_size
+        st = apk.stat()
+        size_bytes = st.st_size
+        meta = _get_apk_metadata(apk)
         return {
             "available": True,
             "filename": apk.name,
             "size_bytes": size_bytes,
             "size_mb": round(size_bytes / (1024 * 1024), 1),
-            "updated_at": int(apk.stat().st_mtime * 1000),
+            "updated_at": int(st.st_mtime * 1000),
+            "version_code": meta["version_code"],
+            "version_name": meta["version_name"],
+            "sha256": meta["sha256"],
+            "sha256_short": meta["sha256_short"],
             "download_url": "/api/v1/download/apk"
         }
     return {

@@ -8,6 +8,7 @@ import {
   shouldUseLowQualityStream,
 } from '../services/audioCache';
 import { getDownloadedBlob } from '../services/offlineStorage';
+import { NativeMediaControls } from '../services/nativeMediaControls';
 import type {
   AudioOutputDevice,
   EQBands,
@@ -2252,22 +2253,46 @@ export const PlayerProvider: React.FC<{ children: React.ReactNode }> = ({ childr
   const handlePrevRef = useRef<() => void>(() => {});
   const handleSeekRef = useRef<(sec: number) => void>(() => {});
 
-  // Register MediaSession action handlers ONCE on mount
+  // Register MediaSession & Native Android MediaControls action handlers ONCE on mount
   useEffect(() => {
-    if (!('mediaSession' in navigator)) return;
-
-    try {
-      navigator.mediaSession.setActionHandler('play', () => handlePlayRef.current());
-      navigator.mediaSession.setActionHandler('pause', () => handlePauseRef.current());
-      navigator.mediaSession.setActionHandler('previoustrack', () => handlePrevRef.current());
-      navigator.mediaSession.setActionHandler('nexttrack', () => handleNextRef.current());
-      navigator.mediaSession.setActionHandler('seekto', (details) => {
-        if (details.seekTime !== undefined) handleSeekRef.current(details.seekTime);
-      });
-      navigator.mediaSession.setActionHandler('stop', () => handlePauseRef.current());
-    } catch (e) {
-      console.warn('Failed to register MediaSession action handlers', e);
+    if ('mediaSession' in navigator) {
+      try {
+        navigator.mediaSession.setActionHandler('play', () => handlePlayRef.current());
+        navigator.mediaSession.setActionHandler('pause', () => handlePauseRef.current());
+        navigator.mediaSession.setActionHandler('previoustrack', () => handlePrevRef.current());
+        navigator.mediaSession.setActionHandler('nexttrack', () => handleNextRef.current());
+        navigator.mediaSession.setActionHandler('seekto', (details) => {
+          if (details.seekTime !== undefined) handleSeekRef.current(details.seekTime);
+        });
+        navigator.mediaSession.setActionHandler('stop', () => handlePauseRef.current());
+      } catch (e) {
+        console.warn('Failed to register MediaSession action handlers', e);
+      }
     }
+
+    if (!NativeMediaControls) return;
+    let mounted = true;
+    let handle: { remove: () => Promise<void> } | null = null;
+    NativeMediaControls.addListener('mediaAction', (ev) => {
+      if (!mounted) return;
+      if (ev.action === 'play') handlePlayRef.current();
+      else if (ev.action === 'pause') handlePauseRef.current();
+      else if (ev.action === 'next') handleNextRef.current();
+      else if (ev.action === 'previous') handlePrevRef.current();
+      else if (ev.action === 'seek' && typeof ev.position === 'number') {
+        handleSeekRef.current(ev.position);
+      }
+    })
+      .then((h) => {
+        if (mounted) handle = h;
+        else void h.remove();
+      })
+      .catch(() => {});
+
+    return () => {
+      mounted = false;
+      void handle?.remove();
+    };
   }, []);
 
   // Update MediaSession metadata when track changes
@@ -2291,9 +2316,28 @@ export const PlayerProvider: React.FC<{ children: React.ReactNode }> = ({ childr
 
   // Keep MediaSession playbackState in sync with isPlaying
   useEffect(() => {
-    if (!('mediaSession' in navigator)) return;
-    navigator.mediaSession.playbackState = isPlaying ? 'playing' : 'paused';
-  }, [isPlaying]);
+    if ('mediaSession' in navigator) {
+      navigator.mediaSession.playbackState = isPlaying ? 'playing' : 'paused';
+    }
+    if (NativeMediaControls && currentTrack) {
+      void NativeMediaControls.updateMetadata({
+        title: currentTrack.title || BRAND_CONFIG.appName,
+        artist: currentTrack.artist || '',
+        album: currentTrack.album || BRAND_CONFIG.appName,
+        artworkUrl: resolveTrackCoverUrl(currentTrack) || '',
+        durationSeconds: duration || currentTrack.duration_seconds || 0,
+        positionSeconds: getActiveDeck()?.currentTime || currentTime || 0,
+        isPlaying,
+      }).catch(() => {});
+    }
+  }, [
+    currentTrack?.id,
+    currentTrack?.title,
+    currentTrack?.artist,
+    currentTrack?.cover_url,
+    isPlaying,
+    Math.floor(duration),
+  ]);
 
   // Keep MediaSession position state in sync with playback for notification seek bar
   useEffect(() => {
